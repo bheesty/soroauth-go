@@ -732,3 +732,31 @@ func TestEd25519SignatureScVal(t *testing.T) {
 		})
 	}
 }
+
+func TestSignerFuncReturnsADistinguishableUnverifiedSigner(t *testing.T) {
+	address := testKeypair(t, "soroauth-signer-func-distinct").Address()
+	signer := SignerFunc(address, func(context.Context, xdr.HashIdPreimage, [32]byte) (xdr.ScVal, error) {
+		return scBytes([]byte("sig")), nil
+	})
+
+	funcSigner, ok := signer.(*FuncSigner)
+	if !ok {
+		t.Fatalf("SignerFunc returned %T, want *FuncSigner", signer)
+	}
+	if !funcSigner.Unverified() {
+		t.Error("FuncSigner.Unverified() = false, want true")
+	}
+	if unverified, ok := signer.(interface{ Unverified() bool }); !ok || !unverified.Unverified() {
+		t.Error("a SignerFunc is not detectable as unverified through the interface")
+	}
+
+	// NewPasskeySigner also wraps a callback but is a different type, so a
+	// caller asking whether a signer came from SignerFunc gets a precise
+	// answer.
+	passkey := NewPasskeySigner(address, make([]byte, 37), func(context.Context, xdr.HashIdPreimage, [32]byte) (xdr.ScVal, error) {
+		return scBytes([]byte("sig")), nil
+	})
+	if _, ok := passkey.(*FuncSigner); ok {
+		t.Error("NewPasskeySigner returned *FuncSigner, want its own type")
+	}
+}
