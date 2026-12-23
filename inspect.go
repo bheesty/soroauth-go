@@ -2,6 +2,7 @@ package soroauth
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/stellar/go-stellar-sdk/xdr"
 )
@@ -224,7 +225,8 @@ func Inspect(entry xdr.SorobanAuthorizationEntry) (EntryInfo, error) {
 	// The root function. Only the contract-call arm names a contract and a
 	// function; the create-contract arms are reported by their absence rather
 	// than by inventing a name for them.
-	if entry.RootInvocation.Function.Type == xdr.SorobanAuthorizedFunctionTypeSorobanAuthorizedFunctionTypeContractFn {
+	switch entry.RootInvocation.Function.Type {
+	case xdr.SorobanAuthorizedFunctionTypeSorobanAuthorizedFunctionTypeContractFn:
 		contractFn := entry.RootInvocation.Function.ContractFn
 		if contractFn == nil {
 			return EntryInfo{}, fmt.Errorf("soroauth: inspect: contract_fn invocation arm is empty")
@@ -235,6 +237,16 @@ func Inspect(entry xdr.SorobanAuthorizationEntry) (EntryInfo, error) {
 		}
 		info.RootContract = contract
 		info.RootFunction = string(contractFn.FunctionName)
+
+	case xdr.SorobanAuthorizedFunctionTypeSorobanAuthorizedFunctionTypeCreateContractHostFn,
+		xdr.SorobanAuthorizedFunctionTypeSorobanAuthorizedFunctionTypeCreateContractV2HostFn:
+		// Create-contract arms: behave as they do today — do not set
+		// RootContract or RootFunction.
+		// No error: these are valid arms that the library knows about but
+		// does not name in the structural summary.
+
+	default:
+		return EntryInfo{}, fmt.Errorf("soroauth: inspect: %w", ErrUnsupportedFunctionType)
 	}
 
 	subInvocations, err := countSubInvocations(entry.RootInvocation.SubInvocations, 1)
@@ -244,4 +256,164 @@ func Inspect(entry xdr.SorobanAuthorizationEntry) (EntryInfo, error) {
 	info.SubInvocations = subInvocations
 
 	return info, nil
+}
+
+// SigningStatus answers whether an entry still needs a signature. It has three
+// values rather than a bool because a source-account entry is neither signed
+// nor unsigned: the transaction envelope's signature covers it.
+type SigningStatus string
+
+const (
+	// SigningNotRequired is a source-account entry, which carries no
+	// signature of its own.
+	SigningNotRequired SigningStatus = "not_required"
+	// SigningComplete is an address entry whose every credential node is
+	// signed.
+	SigningComplete SigningStatus = "complete"
+	// SigningIncomplete is an address entry with at least one credential node
+	// left unsigned.
+	SigningIncomplete SigningStatus = "incomplete"
+)
+
+// SigningStatus reports whether every credential node of the inspected entry
+// carries a signature: the top-level node and, for the delegates arm, every
+// delegate at every depth. It reads the report Inspect produced rather than
+// re-walking the XDR, so it uses exactly Inspect's definition of signed: Void
+// and an empty ScvVec are unsigned.
+//
+// The check is literal, the same reading RequireAllSigned applies. CAP-71-01
+// lets an account that authenticates only through its delegates leave its
+// top-level node Void, and such an entry reports SigningIncomplete here; this
+// cannot know an account's own policy, only whether every node is signed.
+//
+// A source-account entry reports SigningNotRequired. An EntryInfo that did not
+// come from Inspect and names no known credential type reports
+// SigningIncomplete, failing closed.
+func (i EntryInfo) SigningStatus() SigningStatus {
+	switch i.CredentialType {
+	case CredentialTypeSourceAccount:
+		return SigningNotRequired
+	case CredentialTypeAddress, CredentialTypeAddressV2, CredentialTypeAddressWithDelegates:
+		if i.TopLevelSigned && allNodesSigned(i.Delegates) {
+			return SigningComplete
+		}
+		return SigningIncomplete
+	default:
+		return SigningIncomplete
+	}
+}
+
+// IsFullySigned reports whether every credential node in the entry that
+// requires a signature already carries one.
+//
+// A source-account entry never requires a signature — the transaction
+// envelope's own signature covers it — so it is reported as fully signed.
+// For all address arms, the top-level node and every delegate at every
+// nesting depth must carry a signature; an empty ScvVec counts as unsigned,
+// consistent with Inspect's own definition.
+//
+// IsFullySigned re-uses Inspect's report so the two cannot disagree: if Inspect
+// says a node is Signed, IsFullySigned counts it. It does not re-walk the XDR.
+func IsFullySigned(entry xdr.SorobanAuthorizationEntry) (bool, error) {
+	info, err := Inspect(entry)
+	if err != nil {
+		return false, err
+	}
+	if info.CredentialType == CredentialTypeSourceAccount {
+		return true, nil
+	}
+	if !info.TopLevelSigned {
+		return false, nil
+	}
+	return allNodesSigned(info.Delegates), nil
+}
+
+// allNodesSigned returns true when every NodeInfo at every depth is Signed.
+func allNodesSigned(nodes []NodeInfo) bool {
+	for _, n := range nodes {
+		if !n.Signed {
+			return false
+		}
+		if !allNodesSigned(n.Nested) {
+			return false
+		}
+	}
+	return true
+}
+
+// String renders the entry info for a terminal, verdict first.
+//
+// The first line answers the reader's immediate question: what credential arm
+// is this, and is the top-level node signed? Subsequent lines detail the
+// delegate tree (if any), the invocation tree, and the credential fields.
+func (i EntryInfo) String() string {
+	var out strings.Builder
+
+	// Lead with the one-line verdict.
+	arm := i.CredentialType
+	if arm == "" {
+		arm = "unknown"
+	}
+	if i.Address != "" {
+		signedStatus := "unsigned"
+		if i.TopLevelSigned {
+			signedStatus = "signed"
+		}
+		out.WriteString(fmt.Sprintf("%s (%s) [%s]", i.Address, signedStatus, arm))
+	} else {
+		out.WriteString(fmt.Sprintf("(no address) (unsigned) [%s]", arm))
+	}
+	out.WriteString("\n")
+
+	// Credential fields (nonce, expiration) for address arms.
+	if i.Nonce != 0 {
+		out.WriteString(fmt.Sprintf("  nonce: %d\n", i.Nonce))
+	}
+	if i.ValidUntilLedger != 0 {
+		out.WriteString(fmt.Sprintf("  valid until ledger: %d\n", i.ValidUntilLedger))
+	}
+	if i.AddressBound {
+		out.WriteString("  address-bound: yes\n")
+	}
+
+	// Delegate tree.
+	if len(i.Delegates) > 0 {
+		out.WriteString("\ndelegate tree:\n")
+		writeDelegateTreeString(&out, i.Delegates, "")
+	}
+
+	// Invocation tree summary.
+	if i.RootContract != "" || i.RootFunction != "" {
+		out.WriteString("\ninvocation:\n")
+		out.WriteString(fmt.Sprintf("  %s (%s)\n", i.RootFunction, i.RootContract))
+	}
+	if i.SubInvocations > 0 {
+		out.WriteString(fmt.Sprintf("  %d sub-invocation(s)\n", i.SubInvocations))
+	}
+
+	return out.String()
+}
+
+// writeDelegateTreeString writes a delegate tree using the same box-drawing
+// connectors as DelegateTreeASCII, but inline with the String output.
+func writeDelegateTreeString(b *strings.Builder, nodes []NodeInfo, prefix string) {
+	for i, node := range nodes {
+		last := i == len(nodes)-1
+		connector := "├── "
+		nextPrefix := prefix + "│   "
+		if last {
+			connector = "└── "
+			nextPrefix = prefix + "    "
+		}
+		signedStatus := "unsigned"
+		if node.Signed {
+			signedStatus = "signed"
+		}
+		fmt.Fprintf(b, "%s%s%s (%s)\n", prefix, connector, node.Address, signedStatus)
+		if node.Shape != nil {
+			// Shape line should align with the node name, not the connector.
+			fmt.Fprintf(b, "%s%s    shape: %s\n", prefix, strings.Repeat(" ", len(connector)), node.Shape.Description)
+		}
+		writeDelegateTreeString(b, node.Nested, nextPrefix)
+	}
 }

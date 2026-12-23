@@ -2,12 +2,17 @@ package soroauth
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/sha256"
 	"fmt"
+	"math"
+	"math/big"
 	"time"
 
 	"github.com/stellar/go-stellar-sdk/keypair"
 	"github.com/stellar/go-stellar-sdk/network"
+	"github.com/stellar/go-stellar-sdk/strkey"
 	"github.com/stellar/go-stellar-sdk/xdr"
 )
 
@@ -159,6 +164,199 @@ func ExampleNewPasskeySigner() {
 	// Output: signer address: GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF
 }
 
+// ExampleNewPasskeySigner_authorizeEndToEnd signs a passkey wallet's credential
+// node: the entry a simulation returned goes in, the wallet's signature comes
+// out on the node naming that wallet, and the result is the signed entry the
+// transaction carries.
+//
+// ExampleNewPasskeySigner above configures the signer; this one uses it. Two
+// facts about the passkey case are exercised below: a passkey wallet is a custom
+// account, so the credential node names a C… contract address rather than a
+// G… account; and the value the callback returns is the signature ScVal the
+// wallet contract's own __check_auth decodes, a shape no protocol document
+// defines. A backend that receives a real WebAuthn assertion from a browser
+// should build the signer with NewPasskeySignerFromAssertion instead, which
+// verifies the assertion's challenge binding and ES256 signature at Sign time;
+// docs/passkeys.md walks that flow end to end.
+//
+// Every input is derived from a fixed label — the wallet's address, its P-256
+// credential key, the authenticator data, the nonce and the expiration — so the
+// payload and every printed line are identical on every run. The signature bytes
+// are not, and cannot be: SignSecp256r1 signs through crypto/ecdsa with
+// crypto/rand (secp256r1.go), which draws a fresh nonce per signature, so those
+// 64 bytes differ each time. The example verifies them rather than printing
+// them, which is the stronger claim anyway.
+func ExampleNewPasskeySigner_authorizeEndToEnd() {
+	// A passkey wallet's address, derived from a public test label; see
+	// CONTRIBUTING.md#deterministic-test-keys.
+	walletSeed := sha256.Sum256([]byte("soroauth-example-passkey-wallet"))
+	walletStrkey, err := strkey.Encode(strkey.VersionByteContract, walletSeed[:])
+	if err != nil {
+		fmt.Println("error:", err)
+		return
+	}
+	wallet, err := ParseAddress(walletStrkey)
+	if err != nil {
+		fmt.Println("error:", err)
+		return
+	}
+
+	// The credential key a wallet would have registered with its contract,
+	// derived here because a failing run has to reproduce. A wallet's key comes
+	// from the authenticator, not from a label: ScalarBaseMult takes the seed as
+	// a scalar, so it is reduced into [1, n-1] first.
+	credentialSeed := sha256.Sum256([]byte("soroauth-example-passkey-credential"))
+	d := new(big.Int).SetBytes(credentialSeed[:])
+	d.Mod(d, elliptic.P256().Params().N)
+	x, y := elliptic.P256().ScalarBaseMult(d.Bytes())
+	key := &ecdsa.PrivateKey{
+		PublicKey: ecdsa.PublicKey{Curve: elliptic.P256(), X: x, Y: y},
+		D:         d,
+	}
+
+	// What the callback must return: the {public_key, signature} map the wallet
+	// contract decodes — the 65-byte uncompressed SEC1 public key, and the
+	// signature as fixed-width low-S r || s. SignSecp256r1 and
+	// Secp256r1SignatureScVal build exactly that, and the verification below
+	// reads it back off the signed entry to confirm it.
+	walletSignature := func(_ context.Context, _ xdr.HashIdPreimage, payload [32]byte) (xdr.ScVal, error) {
+		signature, err := SignSecp256r1(key, payload)
+		if err != nil {
+			return xdr.ScVal{}, err
+		}
+		return Secp256r1SignatureScVal(&key.PublicKey, signature)
+	}
+
+	// The flags byte of the authenticator data sits at index 32 (WebAuthn
+	// Level 3, §6.1). 0x05 is user presence (bit 0) and user verification
+	// (bit 2): the user proved themselves, not merely touched the device.
+	authenticatorData := make([]byte, 37)
+	authenticatorData[32] = 0x05
+
+	signer := NewPasskeySigner(walletStrkey, authenticatorData, walletSignature,
+		RequireUserPresence(true),
+		RequireUserVerification(true),
+	)
+
+	// The entry simulateTransaction returned, unsigned: an address-bound
+	// credential (CAP-71-01) naming the wallet contract, with a fixed nonce and
+	// no signature yet.
+	invoked := xdr.ContractId(walletSeed)
+	entry := xdr.SorobanAuthorizationEntry{
+		Credentials: xdr.SorobanCredentials{
+			Type: xdr.SorobanCredentialsTypeSorobanCredentialsAddressV2,
+			AddressV2: &xdr.SorobanAddressCredentials{
+				Address:   wallet,
+				Nonce:     1,
+				Signature: xdr.ScVal{Type: xdr.ScValTypeScvVec, Vec: newScVec()},
+			},
+		},
+		RootInvocation: xdr.SorobanAuthorizedInvocation{
+			Function: xdr.SorobanAuthorizedFunction{
+				Type: xdr.SorobanAuthorizedFunctionTypeSorobanAuthorizedFunctionTypeContractFn,
+				ContractFn: &xdr.InvokeContractArgs{
+					ContractAddress: xdr.ScAddress{
+						Type:       xdr.ScAddressTypeScAddressTypeContract,
+						ContractId: &invoked,
+					},
+					FunctionName: xdr.ScSymbol("transfer"),
+					Args:         []xdr.ScVal{},
+				},
+			},
+		},
+	}
+
+	const validUntil = 1000
+	passphrase := network.TestNetworkPassphrase
+
+	// ForAddress is not decoration: AuthorizeEntry writes the signature only
+	// onto a node whose address equals the target, and refuses with
+	// ErrNoMatchingCredentialNode when none does, rather than signing
+	// something the key holder did not intend.
+	signed, err := AuthorizeEntry(context.Background(), entry, signer, validUntil,
+		passphrase, ForAddress(walletStrkey))
+	if err != nil {
+		fmt.Println("error:", err)
+		return
+	}
+
+	info, err := Inspect(signed)
+	if err != nil {
+		fmt.Println("error:", err)
+		return
+	}
+	fmt.Printf("%s wallet_signed=%t expires=%d\n",
+		info.CredentialType, info.TopLevelSigned, info.ValidUntilLedger)
+
+	// Read the value back the way the wallet contract does. An ScMap must be
+	// sorted by key — the host rejects an unsorted one — so
+	// Secp256r1SignatureScVal emits public_key before signature, and a
+	// hand-built map that got the order wrong would be rejected on-chain.
+	value := signed.Credentials.AddressV2.Signature
+	if value.Type != xdr.ScValTypeScvMap || value.Map == nil {
+		fmt.Println("signature is not a map:", value.Type)
+		return
+	}
+	keys := []string{}
+	values := map[string][]byte{}
+	for _, element := range **value.Map {
+		name := string(*element.Key.Sym)
+		keys = append(keys, name)
+		values[name] = []byte(*element.Val.Bytes)
+	}
+	fmt.Printf("signature map: keys=%s public_key=%d bytes signature=%d bytes\n",
+		keys, len(values["public_key"]), len(values["signature"]))
+
+	// The contract is handed the payload hash, not the preimage, so the only
+	// way to check what was written is to rebuild the payload from the signed
+	// entry — including the expiration it now carries, which is part of what
+	// was signed over. Getting this wrong is what a mismatched expiration
+	// looks like from the host's side.
+	preimage, err := Preimage(signed, info.ValidUntilLedger, passphrase)
+	if err != nil {
+		fmt.Println("error:", err)
+		return
+	}
+	payload, err := Payload(preimage)
+	if err != nil {
+		fmt.Println("error:", err)
+		return
+	}
+	// elliptic.Unmarshal returns a nil key for a point that is not on the curve
+	// rather than an error; VerifySecp256r1 refuses such a key, so the failure
+	// is a verification failure and not a panic.
+	walletPublicKeyX, walletPublicKeyY := elliptic.Unmarshal(elliptic.P256(), values["public_key"])
+	walletPublicKey := &ecdsa.PublicKey{
+		Curve: elliptic.P256(),
+		X:     walletPublicKeyX,
+		Y:     walletPublicKeyY,
+	}
+	fmt.Println("verifies over the entry's own payload:",
+		VerifySecp256r1(walletPublicKey, payload, values["signature"]) == nil)
+
+	// The guards are load-bearing, not decorative. A software authenticator can
+	// produce an assertion with presence but no verification, and the same
+	// configuration refuses it before the callback is ever reached.
+	// AuthorizeEntry leaves its input untouched, so the unsigned entry above is
+	// still unsigned and can be signed again.
+	noVerification := make([]byte, 37)
+	noVerification[32] = 0x01
+	unverified := NewPasskeySigner(walletStrkey, noVerification, walletSignature,
+		RequireUserPresence(true),
+		RequireUserVerification(true),
+	)
+	_, err = AuthorizeEntry(context.Background(), entry, unverified, validUntil,
+		passphrase, ForAddress(walletStrkey))
+	fmt.Println("assertion without user verification refused:",
+		sentinelIs(err, ErrVerificationFailed))
+
+	// Output:
+	// address_v2 wallet_signed=true expires=1000
+	// signature map: keys=[public_key signature] public_key=65 bytes signature=64 bytes
+	// verifies over the entry's own payload: true
+	// assertion without user verification refused: true
+}
+
 // ExampleVerifyAll shows how to verify a batch of authorization entries
 // concurrently with custom configuration and per-entry reporting.
 func ExampleVerifyAll() {
@@ -238,4 +436,47 @@ func ExampleWithRetry() {
 	fmt.Println("retry signer configured")
 
 	// Output: retry signer configured
+}
+
+// ExampleExpirationAfter turns a lifetime in ledgers into the absolute ledger
+// number an entry must carry, and shows the two refusals that keep a long
+// lifetime from turning into an expiration in the past.
+//
+// Everything here is fixed so the output is stable, which for this function is
+// the whole input: ExpirationAfter takes two integers and touches no key, no
+// nonce and no network, so there is nothing a deterministic-key scheme would
+// apply to (the values a caller passes usually come from the network's latest
+// ledger). The example deliberately uses small round numbers rather than a
+// real network's, because the sum is network-independent — what the network
+// constrains is the upper bound this function cannot know, documented on the
+// function itself.
+func ExampleExpirationAfter() {
+	const latestLedger = 1_234_567
+
+	for _, ledgers := range []uint32{1, 720} {
+		expiration, err := ExpirationAfter(latestLedger, ledgers)
+		if err != nil {
+			// The only errors are refusals, so this cannot be a transport
+			// failure or anything else worth retrying.
+			fmt.Println("refused:", err)
+			return
+		}
+		fmt.Printf("latest=%d +%d -> %d\n", latestLedger, ledgers, expiration)
+	}
+
+	// A zero lifetime would expire at the current ledger, which the host
+	// treats as already expired, and a sum that overflows would wrap into the
+	// past. Both are refused rather than quietly produced.
+	if _, err := ExpirationAfter(latestLedger, 0); sentinelIs(err, ErrInvalidExpiration) {
+		fmt.Println("zero ledgers refused")
+	}
+	if _, err := ExpirationAfter(math.MaxUint32, 1); sentinelIs(err, ErrInvalidExpiration) {
+		fmt.Println("overflow refused")
+	}
+
+	// Output:
+	// latest=1234567 +1 -> 1234568
+	// latest=1234567 +720 -> 1235287
+	// zero ledgers refused
+	// overflow refused
 }

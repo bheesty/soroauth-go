@@ -74,8 +74,8 @@ const OUT_DIR = join(HERE, "..", "vectors", "passkey");
 // is not evidence about this one, so the generator refuses to run rather than
 // quietly recording something else.
 const REQUIRED_LIBRARY = "smart-account-kit";
-const REQUIRED_LIBRARY_VERSION = "0.8.0";
-const REQUIRED_XDR_SDK_VERSION = "16.3.0";
+const REQUIRED_LIBRARY_VERSION = "0.10.0";
+const REQUIRED_XDR_SDK_VERSION = "16.4.1";
 
 // SCHEMA_VERSION is stamped into every vector and asserted by
 // passkey_golden_test.go, so the two move together or the drift check fails.
@@ -138,7 +138,8 @@ const P256_ORDER = BigInt(
   "0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551",
 );
 
-// A deterministic P-256 public key, as uncompressed SEC1 (0x04 || X || Y). The
+// A deterministic P-256 public key, as uncompressed SEC1 (0x04 || X || Y), from
+// the public test-key scheme in CONTRIBUTING.md#deterministic-test-keys. The
 // private scalar is a hash of the label, so the point is fixed and genuinely on
 // the curve — which matters because soroauth refuses an off-curve key rather
 // than recording a shape it would never emit.

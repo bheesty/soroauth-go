@@ -1,130 +1,93 @@
-# Browser demo: passkey → signed authorization entry → submitted transaction
+# Browser passkey example
 
-A self-contained browser page that signs a Soroban authorization entry with a
-WebAuthn passkey, deriving the payload **in the browser** with the
-`@soroauth/wasm` signing core, submits the transaction to testnet, and prints
-the transaction hash with an explorer link.
+Two pages, with different jobs:
 
-This exists so the passkey story has something you can actually run, instead of
-a guide you have to translate into code yourself.
+- `index.html` is the full testnet loop: build a SAC transfer, simulate, sign
+  with a passkey, re-simulate in enforce mode, submit, and print the hash. It
+  necessarily talks to RPC after load.
+- `offline.html` is the offline signing flow: paste an unsigned entry, sign it
+  with a passkey, and get the signed entry back. It makes **no request after
+  load** and does not submit anything.
 
-## What it does
+## Online passkey flow
 
-1. Builds a native-XLM SAC `transfer` from the wallet contract to a destination
-   you enter, and simulates it in **record** mode to obtain the unsigned
-   authorization entry.
-2. Loads `wasm/dist/soroauth.wasm` (built by `wasm/build.sh`) and calls
-   `preimage(...)` to derive the `HashIdPreimage` and its 32-byte payload
-   locally. No server is asked what to sign.
-3. Registers a passkey if there is not one yet, then runs the assertion ceremony
-   with **the payload as the WebAuthn challenge**.
-4. Verifies the assertion before using it: challenge binding (the challenge in
-   the received `clientDataJSON` must be an encoding of the payload — base64url
-   with or without padding, standard base64, or hexadecimal), the UP/UV flags,
-   and the ES256 signature over `authenticatorData || SHA-256(clientDataJSON)`.
-   Comparing `SHA-256(clientDataJSON)` against the payload instead — which an
-   earlier revision did, following an earlier revision of
-   [`docs/passkeys.md`](../../docs/passkeys.md) — can never hold: the authenticator
-   does not sign a hash of the client data as the challenge, it signs
-   `authenticatorData || SHA-256(clientDataJSON)` and carries the challenge
-   inside that JSON.
-5. Builds the signature ScVal — `{ public_key, signature }` with the 65-byte
-   uncompressed SEC1 key and the 64-byte `r || s` signature, the shape
-   `soroauth.Secp256r1SignatureScVal` emits and the passkey golden vectors in
-   `testdata/vectors/passkey` prove against `smart-account-kit` — and calls
-   `writeSignature(...)`, which writes it only onto credential nodes whose
-   address equals the wallet.
-6. Rebuilds the transaction with the signed entry and simulates again in
-   **enforce** mode. This pass is not optional: signing changes what the
-   transaction costs, so a transaction assembled from the record-mode pass is
-   rejected on resource fees *after* the signature is already attached.
-7. Submits, polls `getTransaction`, and prints the hash, the ledger result and
-   a `stellar.expert` link.
+On `index.html`, first create a passkey. The page derives the smart-account
+address from the WebAuthn credential ID, the configured deployer public key, and
+network passphrase; it checks that derivation against the pinned
+`smart-account-kit` implementation. The passkey's private key stays with the
+authenticator. The page stores only the credential ID and public coordinates
+needed for later assertions in browser `localStorage`.
 
-## Who pays the fee
+The derived address is not proof that a compatible account contract has been
+deployed or enrolled on the network. The selected deployer and wallet contract
+must use the same derivation and the account must accept the example's
+`{public_key, signature}` map. Configure a testnet RPC, destination, fee payer,
+and either a relayer or a throwaway testnet fee-payer secret before submitting.
+The page's fee-payer secret stays in memory and is used only to sign the
+transaction envelope; a relayer avoids putting that secret in the browser.
 
-A contract account (`C…`) cannot be a transaction source, so the authorization
-entry exists precisely because the wallet authorizes a transaction somebody else
-pays for. There is no way around needing a fee payer, so the page offers two:
+The online loop is a network demo, not an offline proof. Testnet acceptance is
+proved only by a live run; the offline page and its tests prove local signing
+behavior and request isolation.
 
-- **A relayer URL** (preferred): the page POSTs the fully assembled,
-  payer-unsigned transaction and the relayer adds the fee-payer signature and
-  submits it. No secret ever enters the page. See [the relayer contract](#the-relayer-contract).
-- **A testnet fee-payer secret** typed into the page: the self-contained path
-  for trying it right now. It is held in memory for the single submission, never
-  written to storage, never logged, and never sent anywhere but the signed
-  transaction. Use a throwaway testnet key.
+## Offline signing page
 
-### The relayer contract
-
-One endpoint, two fields:
-
-```
-POST <relayerUrl>
-Content-Type: application/json
-
-{ "transaction_xdr": "<base64 TransactionEnvelope, fee-payer-unsigned>" }
-
-200 OK
-{ "hash": "<transaction hash>" }
-```
-
-The relayer decodes the envelope, adds the fee-payer signature, calls
-`sendTransaction`, and returns the hash. It is the same division of labour as
-server-side relaying for a smart-wallet backend: the browser holds the passkey,
-the backend holds the fee payer.
-
-## How to run it
-
-The page needs to fetch the WASM file, which a `file://` page usually cannot do,
-and WebAuthn requires a secure context (`https://` or `http://localhost`). Build
-the core and serve the repository over localhost:
+Build the local assets (the WASM core, the matching Go runtime shim, and the
+typed wrapper), then serve this directory:
 
 ```sh
-./wasm/build.sh            # writes wasm/dist/soroauth.wasm + wasm_exec.js
+./examples/browser-passkey/build-offline.sh
 python3 -m http.server 8000
+# open http://localhost:8000/examples/browser-passkey/offline.html
 ```
 
-Then open `http://localhost:8000/examples/browser-passkey/`.
+`offline.html` references only `./dist/`, `./offline.js`, and `offline.html`
+itself. There is no CDN, no web font, and no source-map fetch. The `dist/`
+directory is a build artifact and is gitignored; the script fails loudly if the
+Go or Node toolchain is missing rather than falling back to a remote copy.
 
-You also need a **passkey wallet contract deployed on testnet** with a positive
-XLM balance, whose `__check_auth` decodes the signature ScVal this page builds.
-This demo does not deploy one, and the repository's own fixture contracts
-(`e2e/contracts/`) all use `type Signature = ()` — they authenticate through
-CAP-71 delegates and decode no P-256 shape — so none of them can be used here.
+The flow, entirely in the page:
 
-A passkey created for `localhost` is scoped to `localhost`, so the demo never
-touches a real relying party.
+1. `soroauth.preimage()` derives the preimage and 32-byte payload from the
+   pasted entry, the expiration ledger, and the network passphrase.
+2. The payload is the WebAuthn challenge. The assertion is checked locally:
+   challenge binding, the UP and UV flags, and ES256 over
+   `authenticatorData || SHA-256(clientDataJSON)`.
+3. `soroauth.passkeySignature()` builds the `{public_key, signature}` ScVal with
+   the same Go code the native library and the golden vectors use.
+4. `soroauth.writeSignature()` writes that ScVal onto every node whose address
+   matches the address you entered.
 
-## Verification status
+### What offline does and does not protect
 
-**The page has not been run end to end, and cannot be in CI.** It needs a
-browser, a platform authenticator, and a deployed passkey wallet contract on
-testnet, none of which exist in the build environment.
+Offline protects the signing step on this page: the bytes signed are derived
+from the entry in the browser, the page needs no server to compute or attach the
+signature, and an automated test fails on any request after load.
 
-What *is* checked is `app.test.mjs`, which runs in CI and locally
-(`node examples/browser-passkey/app.test.mjs`, or `make demo-check` after
-`cd testdata/gen && npm ci`): the SDK calls the flow makes, the credential-arm
-walk, the explorer link, the DER-to-compact conversion, and the signature ScVal
-shape, all against the same pinned `@stellar/stellar-sdk@17.1.0` the page loads.
-It exists because it already caught real bugs that a browser would have shown
-as, at best, an unexplained `TypeError`:
+It does not protect against a compromised host, a malicious browser extension
+with access to the page, a passkey provider that exports the key, or ledger
+state the entry commits to. The host machine and the authenticator are still in
+the trust boundary. Do not read "offline" as "air-gapped": a page cannot prove
+what the rest of the machine is doing.
 
-- the page was written against the 16.x XDR accessor methods
-  (`entry.credentials()`, `credentials.switch().name`, `new xdr.ScSymbol(...)`,
-  `new xdr.ScMap(...)`) while importing 17.1.0, whose bindings expose read-only
-  properties, a `type` discriminant and factories that take plain values;
-- it passed the raw 32-byte X coordinate as `public_key` while
-  `Secp256r1SignatureScVal` and the passkey golden vectors both use the 65-byte
-  uncompressed SEC1 key;
-- its challenge-binding check compared `SHA-256(clientDataJSON)` against the
-  payload, which can never hold. `verifyChallengeBinding` now matches the
-  challenge string against the encodings of the payload, the way
-  `WebAuthnAssertion.VerifyChallenge` does, and the check has cases for both
-  accepted spellings and four rejections.
+## Test
 
-If you run the page and it fails past those checks, that is a bug report worth
-filing — the parts that *are* proven (`preimage` and `writeSignature` against
-the golden vectors and a live testnet scenario) live in the rest of this
-repository, so a failure here most likely points at the ceremony or the wallet
-contract, not the core.
+The offline test drives Chromium 159 through the pinned Playwright 1.65.1
+dependency, using Chromium's CDP virtual authenticator. After the page reports
+that it loaded (all local assets in memory), the test routes every request to a
+violation list and aborts it, then registers a passkey and signs the
+`v2_contract_address_testnet` vector. It decodes the resulting entry and checks
+the address-bound credential arm and signature ScVal shape. It fails if any
+request is made, including fonts and source maps.
+
+```sh
+cd examples/browser-passkey
+npm ci
+npx playwright install --with-deps chromium
+./build-offline.sh
+node offline.test.mjs
+```
+
+`app.test.mjs` is the separate Node-only check for the online page's SDK calls,
+credential-arm walk, address derivation against `smart-account-kit`, and the
+committed passkey signature vector. It is not a browser run.

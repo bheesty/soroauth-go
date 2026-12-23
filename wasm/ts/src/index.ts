@@ -98,6 +98,39 @@ export interface Soroauth {
     seedHex: string,
     forAddress?: string,
   ): string;
+
+  /**
+   * Build the `{public_key, signature}` ScVal a passkey wallet contract
+   * decodes, from a 65-byte uncompressed SEC1 P-256 key and a 64-byte raw
+   * low-S `r || s` signature, both hex-encoded. This keeps the offline page
+   * free of a second XDR implementation.
+   */
+  passkeySignature(publicKeyHex: string, signatureHex: string): string;
+
+  /**
+   * The same as passkeySignature, but from the DER signature a WebAuthn
+   * assertion actually carries (`response.signature`), whose s value may be
+   * the high-S form. The DER parse and the low-S normalisation happen in the
+   * Go core, not here, so the browser and the library cannot disagree about
+   * the bytes. Both arguments are hex.
+   */
+  passkeySignatureFromDER(
+    publicKeyHex: string,
+    signatureDerHex: string,
+  ): string;
+
+  /** The structural report for an entry, as soroauth.Inspect returns it. */
+  inspect(entryB64: string): Record<string, unknown>;
+
+  /** The risk analyzer's findings, with currentLedger enabling the
+   * far-future expiration heuristic when non-zero. */
+  analyze(entryB64: string, currentLedger?: number): unknown[];
+
+  /** The ASCII delegate tree. `format` is "ascii"; anything else is refused. */
+  renderTree(entryB64: string, format?: string): string;
+
+  /** The ASCII invocation tree. */
+  renderInvocations(entryB64: string): string;
 }
 
 /** Options for {@link loadSoroauth}. */
@@ -235,6 +268,44 @@ function wrap(raw: RawBindings): Soroauth {
         "authorizeWithSeed",
       );
       return requireField(result.entryB64, "entryB64", "authorizeWithSeed");
+    },
+    passkeySignature(publicKeyHex, signatureHex) {
+      const result = unwrap(
+        raw.passkeySignature(publicKeyHex, signatureHex),
+        "passkeySignature",
+      );
+      return requireField(
+        result.signatureScvalB64,
+        "signatureScvalB64",
+        "passkeySignature",
+      );
+    },
+    passkeySignatureFromDER(publicKeyHex, signatureDerHex) {
+      const result = unwrap(
+        raw.passkeySignatureFromDER(publicKeyHex, signatureDerHex),
+        "passkeySignatureFromDER",
+      );
+      return requireField(
+        result.signatureScvalB64,
+        "signatureScvalB64",
+        "passkeySignatureFromDER",
+      );
+    },
+    inspect(entryB64) {
+      const result = unwrap(raw.inspect(entryB64), "inspect");
+      return JSON.parse(requireField(result.json, "json", "inspect"));
+    },
+    analyze(entryB64, currentLedger = 0) {
+      const result = unwrap(raw.analyze(entryB64, currentLedger), "analyze");
+      return JSON.parse(requireField(result.json, "json", "analyze"));
+    },
+    renderTree(entryB64, format = "ascii") {
+      const result = unwrap(raw.renderTree(entryB64, format), "renderTree");
+      return requireField(result.tree, "tree", "renderTree");
+    },
+    renderInvocations(entryB64) {
+      const result = unwrap(raw.renderInvocations(entryB64), "renderInvocations");
+      return requireField(result.tree, "tree", "renderInvocations");
     },
   };
 }

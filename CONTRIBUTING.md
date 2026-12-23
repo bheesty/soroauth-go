@@ -1,8 +1,120 @@
-# Contributing
+# Contributing to soroauth
 
-Thanks for looking. This library produces signatures that move money, so the bar
-for changes is higher than the size of the codebase suggests. Most of what
-follows exists to keep the evidence honest rather than to police style.
+## Overview
+
+## Your first contribution, in ten steps
+
+The rest of this document is long because it carries the reasoning behind each
+rule. This checklist is the short path to a green pull request; each step links
+the section that explains it.
+
+- [ ] **1. Pick an issue and get assigned.** Comment on it and wait. Complexity
+      and area labels are what work is chosen from — see
+      [Picking up an issue](#picking-up-an-issue).
+- [ ] **2. Clone and run the suite before changing anything**, so you know a
+      later failure is yours: `git clone … && cd soroauth-go && go test ./...`.
+      Go 1.26.3 or later is the only requirement for the library and CLI — see
+      [Setup](#setup).
+- [ ] **3. Branch.** Name it after the work, not the issue number alone:
+      `docs/161-onboarding-checklist`, `feat/entry-diff`.
+- [ ] **4. Write the test first where you can.** A test that cannot fail reads
+      as evidence and is worse than none; if you expect a failure, assert
+      _which_ failure — see [What a change needs](#what-a-change-needs).
+- [ ] **5. Cite anything you claim about the protocol.** A doc comment, README
+      line or commit body that states host behaviour needs the CAP, the
+      `rs-soroban-env` file and function, or the SDK file and line. Not memory.
+- [ ] **6. Never hand-edit a golden vector.** If your change moves the bytes,
+      regenerate with `make vectors` and say in the commit body which CAP
+      requires the move — see [Golden vectors](#golden-vectors).
+- [ ] **7. Run `make`** — that is `fmt`, `vet` and `test`. Also run the
+      pre-merge supply-chain audit:
+      `./scripts/supply-chain-scan.sh origin/main HEAD`. If you touched any
+      Markdown, also run `npx prettier --write '**/*.md'`, because the build
+      checks it. `golangci-lint run ./...` is a local gate worth running too —
+      see [Make targets](#make-targets) and [Running Tests](#running-tests).
+- [ ] **8. Commit in conventional form**, lowercase and imperative, one logical
+      unit per commit, with the command you ran and its real output in the body
+      — see [Commit format](#commit-format).
+- [ ] **9. Open the pull request** with one `Closes #<n>` line per issue it
+      resolves, what you changed, and how you verified it. A space-separated
+      list (`Closes #1 #2`) links only the first issue, and a closing line added
+      after the pull request is merged closes nothing, so write them before the
+      merge — otherwise an issue the work delivered stays open. Four checks gate
+      the merge: `vet and test`, `golden vectors are reproducible`,
+      `contracts build and test`, and `supply chain scan`.
+- [ ] **10. If the work turned out larger than its complexity label**, say so on
+      the issue rather than absorbing it silently.
+
+One thing that is not on the list: do not report a signature-correctness or
+key-handling bug in a public issue or pull request. See
+[Security Issues](#security-issues).
+
+## Picking up an issue
+
+Issues carry a complexity label and an area label, and those two are how work is
+chosen; complexity is also what an issue's Stellar Wave points are counted from.
+What each label means, who applies it, and who has the final say on complexity
+is documented in [docs/labels.md](docs/labels.md).
+
+## The ci-local manifest and classification vocabulary
+
+When a contributor adds a workflow job or step without classifying it in the
+manifest, `make ci-local` or `go test ./scripts/cilocal` fails with a message
+like:
+
+```text
+cilocal: the manifest and the CI workflows disagree, so a check could be missing from this run:
+  - ci.yml/new-job: missing from manifest.json
+fix scripts/cilocal/manifest.json (see its "note")
+```
+
+To fix this, classify the job or step in `scripts/cilocal/manifest.json`. The
+manifest's terms and classification vocabulary are defined as follows:
+
+- **`run`**: Lists, by name, the `run:` steps of a job that run locally exactly
+  as the workflow writes them. Every `run:` step of a job that is not skipped
+  must appear under exactly one of `run` and `steps`; a new step in neither
+  fails the check, naming its workflow, job and step.
+- **`requires`**: Names tools whose absence skips the job with that reason.
+- **`skip`**: Explains why a whole job or step cannot run on a developer
+  machine. **Rule:** Never add a `skip` to make a failing check go away; a skip
+  is only for work a laptop cannot perform or cannot evaluate (for example, a
+  condition that depends on a GitHub event).
+- **`os`**: Limits a job to the listed `GOOS` values (CI runs on Linux). On any
+  other host, the job is reported as skipped with that reason.
+- **`steps`**: Classifies single steps by name with exactly one of:
+  - **`skip`**: A check that did not run, counted and shown in the summary.
+  - **`command`**: A local stand-in command, accompanied by `why` explaining the
+    difference from CI.
+  - **`covered`**: Indicates another step's command already does this step's
+    work, so nothing is lost.
+  - **`bookkeeping`**: CI plumbing with no check in it (such as uploading
+    artifacts or writing job summaries).
+
+Actions that only set a runner up are listed under `plumbing`; any other action
+in a runnable job must be classified because an action cannot be executed
+locally.
+
+## Pull request checks
+
+A pull request reports two workflows: `ci.yml` and `security.yml`. The branch
+ruleset requires exactly four jobs:
+
+| Required check                    | Workflow / job                  |
+| --------------------------------- | ------------------------------- |
+| `vet and test`                    | `ci.yml` / `build`              |
+| `golden vectors are reproducible` | `ci.yml` / `golden-drift`       |
+| `contracts build and test`        | `ci.yml` / `contracts`          |
+| `supply chain scan`               | `security.yml` / `supply-chain` |
+
+Everything else on a pull request is advisory: the remaining jobs in `ci.yml`
+(including the path-filtered browser, deploy, OpenAPI and Terraform jobs, which
+run when their changed-path filter matches) and `security.yml` (CodeQL,
+dependency review, spellcheck, internal/external links, advisory scan, secret
+scan, and main health). Advisory jobs can fail without blocking merge unless the
+branch ruleset is changed, but their rows remain visible even when a path filter
+skips their work. Other workflows are scheduled, manual, push-only, or
+release-only and do not run on pull requests.
 
 ## Setup
 
@@ -12,266 +124,213 @@ cd soroauth-go
 go test ./...
 ```
 
-That is the whole setup for the library and CLI. Go 1.25.0 or later.
+That is the whole setup for the library and CLI. Go 1.26.3 or later.
+
+The pinned `github.com/stellar/go-stellar-sdk` version and the policy for moving
+it live in [docs/sdk-support.md](docs/sdk-support.md).
 
 Two optional pieces need more:
 
 - **Regenerating golden vectors** needs Node (>= 22.12.0, what
   `@stellar/stellar-sdk@17.1.0` declares).
 - **Running the e2e tests** needs Rust 1.93.0 (pinned in
-  `e2e/contracts/rust-toolchain.toml`, rustup will fetch it) and
-  `stellar-cli` 28.0.0.
+  `e2e/contracts/rust-toolchain.toml`, rustup will fetch it) and `stellar-cli`
+  28.0.0 (pinned in `e2e/contracts/stellar-cli.version`). See
+  [the fixture contract quickstart](docs/fixture-quickstart.md) for a
+  step-by-step build and deploy guide from a clean checkout.
 - **Working on the wallet SDK adapter** (`adapters/walletsdk`) needs nothing
-  extra, but it is a module of its own with its own test loop; see
-  [The nested adapter module](#the-nested-adapter-module).
-- **Running the Python parity harness** needs Python 3.10+ and the pinned SDK
-  in `testdata/parity-python/requirements.txt`; `make parity` creates a venv
-  and installs it. The differential fuzzing harness reuses the same venv and
-  SDK: `make differential`.
-- **Working on the WebAssembly core or the TypeScript wrapper** needs Node
-  (the same 22+ the rest of the tooling uses). `make wasm-check` builds the
-  module and proves it byte-identical to the golden vectors; `make ts-test`
-  typechecks and tests the wrapper package.
+  extra, but it is a module of its own with its own test loop; run
+  `cd adapters/walletsdk && go test ./...`.
+- **Running the Python parity harness** needs Python 3.10+ and the pinned SDK in
+  `testdata/parity-python/requirements.txt`; `make parity` creates a venv and
+  installs it. The differential fuzzing harness reuses the same venv and SDK:
+  `make differential`.
+- **Working on the WebAssembly core or the TypeScript wrapper** needs Node (the
+  same 22+ the rest of the tooling uses). `make wasm-check` builds the module
+  and proves it byte-identical to the golden vectors; `make ts-test` typechecks
+  and tests the wrapper package.
+
+### Dev container (optional)
+
+If you would rather not install those toolchains, `.devcontainer` describes a
+container with Go, Node, Rust and `stellar-cli` already installed, for VS Code's
+Dev Containers or GitHub Codespaces. It is an option, not required: the local
+instructions above stay the reference, and nothing here assumes you use it.
+
+Its versions are never typed into the container's files. `go.mod`, the
+`rust-toolchain.toml` files, `testdata/gen/package.json` (Node's `engines`) and
+`e2e/contracts/stellar-cli.version` are read when the image is built, so
+changing a pin changes the container, and every download is checked against a
+published or committed checksum. When you bump `stellar-cli`, update
+`e2e/contracts/stellar-cli.sha256` with the new release's sums for both Linux
+architectures. `bash .devcontainer/verify.sh` inside the container checks that
+every tool is the pinned version and that `make`, `make vectors-check` and the
+build half of `make e2e` work from a clean start (the e2e scenarios themselves
+need testnet). The `ci / devcontainer` workflow builds the container and runs
+that script when a pin or the container changes, and weekly, so it cannot rot
+silently.
+
+### Pre-Merge Supply-Chain Audit
+
+The repository runs `scripts/supply-chain-scan.sh` as a required status check
+before any merge. You should run it locally against your branch before opening a
+pull request.
+
+To run the scan against a pull request (comparing against `origin/main`):
+
+```sh
+./scripts/supply-chain-scan.sh origin/main HEAD
+```
+
+To run it against your working tree changes:
+
+```sh
+./scripts/supply-chain-scan.sh origin/main
+```
+
+- **Blocking:** Patterns with no legitimate use in this repository (e.g.,
+  specific risk indicators or forbidden constructs). A blocking finding causes
+  the scan to fail and blocks merge. If encountered, remove the offending
+  pattern or explain it thoroughly in the pull request description if it is a
+  false positive.
+- **Warning:** Suspicious constructs or patterns requiring human review.
+  Warnings should be inspected and addressed or clarified before review.
+
+Always capture the exit status directly from the script invocation, never
+through a pipe. Reading `$?` or piping the output (e.g.,
+`./scripts/supply-chain-scan.sh ... | cat`) hides the script's actual exit code
+and gives the status of the right-hand side of the pipe (`cat`), which has
+caused real mistakes.
 
 ## Make targets
 
 The Makefile wraps the common tasks, so the commands below exist in one place
 rather than across several documents. Run `make help` for the list.
 
-| Target | What it runs |
-|---|---|
-| `make` (default) | `fmt`, `vet` and `test` |
-| `make fmt` | fails if `gofmt -l .` reports anything |
-| `make vet` | `go vet ./...` |
-| `make test` | `go test ./...` |
-| `make build` | builds the CLI to `bin/soroauth` |
-| `make vectors` | `cd testdata/gen && npm ci && node gen.mjs && node gen-passkey.mjs` |
-| `make vectors-check` | regenerates the vectors and fails if the committed files changed |
-| `make demo-check` | checks the browser demo's logic against the pinned SDK (`node examples/browser-passkey/app.test.mjs`) |
-| `make e2e` | builds the test contract with `stellar-cli` and runs `go test -tags e2e -v ./e2e/...` |
-| `make parity` | installs the pinned Python SDK into `.venv-parity` and runs the parity harness and its tests |
-| `make parity-rust` | runs the Rust stellar-xdr parity harness and its tests (needs Rust 1.93.0) |
-| `make differential` | regenerates the differential fuzzing corpus and checks it with the Go, JS and Python implementations |
-| `make wasm` | builds the js/wasm signing core to `wasm/dist/` |
-| `make wasm-check` | builds the wasm core and replays every golden vector through it |
-| `make ts-test` | typechecks and tests the `@soroauth/wasm` TypeScript package |
-| `make clean` | removes `bin/`, the wasm build output and the parity venv |
+| Target               | What it runs                                                                                          |
+| -------------------- | ----------------------------------------------------------------------------------------------------- |
+| `make` (default)     | `fmt`, `vet` and `test`                                                                               |
+| `make audit`         | the supply-chain scan over `origin/main..HEAD` (the required check runs the same script)              |
+| `make fmt`           | fails if `gofmt -l .` reports anything                                                                |
+| `make vet`           | `go vet ./...`                                                                                        |
+| `make test`          | `go test ./...`                                                                                       |
+| `make coverage`      | measures test coverage and enforces the per-package floors in `testdata/coverage/floors.json`         |
+| `make ci-local`      | runs everything CI runs, in CI's order, with CI's commands; skips are reported with their reason      |
+| `make soak`          | runs the long-running batch signing soak (race detector on, `SOAKTIME`, default 2m)                   |
+| `make build`         | builds the CLI to `bin/soroauth`                                                                      |
+| `make vectors`       | `cd testdata/gen && npm ci && node gen.mjs && node gen-passkey.mjs`                                   |
+| `make vectors-check` | regenerates the vectors and fails if the committed files changed                                      |
+| `make demo-check`    | checks the browser demo's logic against the pinned SDK (`node examples/browser-passkey/app.test.mjs`) |
+| `make e2e`           | builds the test contract with `stellar-cli` and runs `go test -tags e2e -v ./e2e/...`                 |
+| `make parity`        | installs the pinned Python SDK into `.venv-parity` and runs the parity harness and its tests          |
+| `make parity-rust`   | runs the Rust stellar-xdr parity harness and its tests (needs Rust 1.93.0)                            |
+| `make host-probe`    | runs the real Soroban host against delegate trees and asserts the limits in `docs/host-rules.md`      |
+| `make differential`  | regenerates the differential fuzzing corpus and checks it with the Go, JS and Python implementations  |
+| `make wasm`          | builds the js/wasm signing core to `wasm/dist/`                                                       |
+| `make wasm-check`    | builds the wasm core and replays every golden vector through it                                       |
+| `make ts-test`       | typechecks and tests the `@soroauth/wasm` TypeScript package                                          |
+| `make clean`         | removes `bin/`, the wasm build output and the parity venv                                             |
 
 No target hides a failure. `make fmt` exits non-zero when a file needs
 formatting instead of printing a warning, `make vectors-check` exits non-zero
 when regeneration changes a committed vector, and `make e2e` refuses to run
 without `stellar-cli` rather than failing later with an obscure test error.
 
-## Before you open a pull request
+`make` is the fast loop and stays that way. A branch can pass it and still fail
+on push, because CI also runs the vector drift check, the adapter modules, the
+parity suites, the wasm replay, prettier, cspell and the link check. Run
+`make ci-local` before pushing to run all of it, in CI's order, with CI's
+commands: it reads the `run:` steps out of `.github/workflows` and executes
+them, so a step added to a workflow runs there without editing the Makefile. It
+is slow and wants the optional toolchains. A job whose tool is missing, or that
+cannot run on a laptop (publishing a release, live testnet, anything needing
+secrets), is listed as skipped with the reason in the final summary and is never
+passed silently; `make ci-local CI_LOCAL_FLAGS=-strict` turns any skip into a
+failure, and `CI_LOCAL_FLAGS=-list` shows what would run. The CI steps are
+classified in `scripts/cilocal/manifest.json`, and `go test ./scripts/cilocal`
+(part of `make test` and of CI) fails when a workflow gains a job or step the
+manifest does not account for, so add a new job there when you add it to a
+workflow. `make ci-local-check` runs only that drift check.
 
-```sh
-make            # fmt, vet and test
-```
+## What a change needs
 
-The underlying commands are:
+A change is ready for review when its behavior is covered by a test that would
+fail without the change, exported APIs explain their purpose and constraints,
+and protocol claims cite the source that supports them. Changes to authorization
+entries must preserve caller input, and errors must be returned rather than
+silently ignored.
 
-```sh
-gofmt -l .        # must print nothing
-go vet ./...
-golangci-lint run ./...
-go test -race ./...
-```
+Run the relevant checks in [Running Tests](#running-tests) and include the exact
+commands and outcomes in the pull request. When editing a README example, update
+both its source and its fenced block as described in
+[Verifying README snippets compile](#verifying-readme-snippets-compile).
 
-CI runs all of these except `golangci-lint`, plus the golden-vector drift check
-and the contract build; the signing-path budget check runs on push to main (see
-[Benchmarks](#benchmarks)). `golangci-lint` is a local gate only, because pull
-requests are capped at three checks — see [Linting](#linting).
+**Fixing a correctness bug?** Add the exact input that triggered it to
+`testdata/regressions/` (not a simplified version of it) and register its name
+in `manifest.json`'s active list, so the bug stays caught after the test written
+beside this fix is refactored into something else. See
+`testdata/regressions/README.md`.
 
-The suite runs with `-race` because `internal/xdrcopy` shares encoder and
-decoder buffers across calls through `sync.Pool`; without the detector,
-`TestCopyConcurrentReuse` would still pass on code that races.
+## Adding Recipes
 
-`internal/xdrcopy` also has a round-trip fuzz target, which the same `-race`
-reasoning covers: it asserts a copy is byte-identical to its source and shares
-no memory with it. Run it locally with
+When adding a new recipe to the README:
 
-```sh
-go test -fuzz=FuzzCopyRoundTrip -fuzztime=30s ./internal/xdrcopy
-```
+1. Create a new Go file in `internal/readmesnippets/` with a
+   `// snippet:start <name>` / `// snippet:end <name>` marker pair.
+2. The code between markers must be a complete, compiling program (not a
+   fragment).
+3. Add the snippet name and source file to `readme_test.go` in the
+   `readmeSnippets` variable.
+4. Add the ```go code block to `README.md` in the appropriate location (after
+   the existing blocks, maintaining order).
+5. Run `go test -run TestReadmeSnippetsMatchTheirSource -v` to verify all blocks
+   match.
 
-## Linting
+**Golden vector rule**: Never edit a vector by hand. If a golden vector needs
+updating, regenerate it with `make vectors` and commit the new JSON. The CI
+drift check (`make vectors-check`) will fail if the Go code produces different
+output.
 
-The gate is `.golangci.yml`, run locally. There is no `lint` job in
-`.github/workflows/ci.yml`: pull requests are capped at three checks, and the
-two that gate a merge are `vet and test` and `golden vectors are reproducible`.
-Run the linter before you push; a reviewer may also run it.
+## Regenerating Golden Vectors
 
-The config is deliberately small, and each linter in it is there because the
-project would actually fix what it reports; the file says which and why, and
-which linters are off on purpose. A linter whose findings are all suppressed
-should be deleted rather than left as decoration.
+Vectors are generated in `testdata/vectors/` by `gen.mjs` using
+`@stellar/stellar-sdk@17.1.0`.
 
-The config was verified against `v2.14.0`. Install that version and run it from
-the repository root:
+```bash
+# Install dependencies
+cd testdata/gen && npm ci
 
-```sh
-GOBIN="$PWD/.tools" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.14.0
-./.tools/golangci-lint run ./...
-```
-
-`.tools/` is gitignored. `golangci-lint run` prints `0 issues.` and exits 0 when
-clean; a finding names the file, the line and the linter. Fix a finding rather
-than excluding it. The one documented exception is `fmt.Fprint*` to the CLI's
-own stdout/stderr streams, listed under `errcheck.exclude-functions`; adding to
-that list needs a reason in the config, not a `//nolint` at the call site.
-
-### The nested adapter module
-
-`adapters/walletsdk` is a Go module of its own, so `./...` from the repository
-root does not reach it: the go tool stops at the first directory holding a
-`go.mod`. It has its own CI job, and its own loop:
-
-```sh
-cd adapters/walletsdk
-gofmt -l .
-go vet ./...
-go test -race ./...
-```
-
-It is a separate module on purpose: it is the only place a wallet SDK is
-named, and keeping it out of the root module is what stops `go get` of
-soroauth from pulling one in. Nothing in the root module may depend on it,
-and `TestRootModuleStaysFreeOfWalletSDKs` in the adapter's own tests fails if
-a wallet SDK appears in the root `go.mod` or `go.sum`.
-
-Because the two are separate modules, `adapters/walletsdk/go.mod` carries a
-`replace` back to the repository root, so the adapter is tested against the
-soroauth in this checkout rather than a published version. The root module is
-not tagged yet; once it is, the adapter is the module that needs its own
-`adapters/walletsdk/vX.Y.Z` tags before anyone outside this repository can
-`go get` it.
-
-## Parity harnesses
-
-The golden vectors prove soroauth agrees with `@stellar/stellar-sdk`. They
-cannot prove that agreement is *correct*, because a bug shared by both
-implementations would be frozen into the vectors. Three harnesses close that
-gap by recomputing the vectors with other implementations:
-
-- **Python** (`testdata/parity-python/`), against the separately maintained
-  `stellar-sdk` on PyPI. `make parity` imports every vector, rebuilds the
-  preimage and payload, and compares. Cases with no preimage (source-account
-  entries) are skipped loudly and counted; a run that checks nothing fails.
-- **Rust** (`testdata/parity-rust/`), against the separately maintained
-  [`stellar-xdr`](https://crates.io/crates/stellar-xdr) crate, which is what
-  the Soroban host itself decodes with. `make parity-rust` recomputes every
-  vector's preimage and payload and compares; the crate is pinned exactly in
-  `Cargo.toml` and `Cargo.lock` and the harness refuses to run against another
-  version. Cases with no preimage (source-account entries) are skipped loudly
-  and counted, and a run that checks nothing fails.
-- **Differential fuzzing** (`testdata/differential/`), which is the one that
-  reaches the entries nobody wrote down. `cmd/difffuzz` generates a random but
-  deterministic corpus across every credentials arm and records this library's
-  preimage and payload for each; `make differential` then requires
-  `@stellar/stellar-sdk` and the Python `stellar-sdk` to reproduce every one.
-  A case that diverged is frozen into `testdata/differential/regressions/` and
-  keeps being checked. **A divergence is a release blocker.**
-- **WebAssembly** (`wasm/parity.mjs`), against the wasm build of this same
-  library. `make wasm-check` proves the browser build emits the same bytes as
-  the native one.
-
-The golden-vector harnesses are pinned: the Python SDK in `requirements.txt`,
-the JS SDK in `testdata/gen/package.json`, the differential verifier's JS SDK
-in `testdata/differential/package.json`. **Never edit a vector or a corpus case
-to make a harness pass.** A disagreement means one implementation is wrong;
-open an issue with the protocol reference (CAP-46-11, CAP-71-01, CAP-71-02) and
-investigate.
-
-## The WebAssembly core and the TypeScript wrapper
-
-`cmd/soroauthwasm` compiles the signing core to `js/wasm`. It is a thin binding
-over the same `soroauth` package the native build uses — it does not reimplement
-anything — and it is behind `//go:build js && wasm`, so `go build ./...` visits
-it only when you ask for that target. `wasm/build.sh` builds it together with
-the matching `wasm_exec.js`.
-
-`wasm/ts` is the `@soroauth/wasm` npm package: a typed wrapper over those
-bindings. It is a wrapper, not a second implementation, and its tests run under
-jsdom plus a real-wasm integration test.
-
-The interactive TUI (`tui.go`) is excluded from js/wasm builds, because
-bubbletea does not compile for that target. The CLI, which is never built for
-js/wasm, still has it.
-
-## Benchmarks
-
-The signing path has committed benchmarks in `bench_signing_test.go` covering
-`Preimage`, `Payload`, `AuthorizeEntry` on all three arms (legacy, V2,
-delegates, including a depth-8 delegate chain), `AuthorizeAll` over a
-12-entry, 4-signer batch, and `BenchmarkXDRCopy` — the deep copy in
-`internal/xdrcopy` that every entry-returning function performs, in its two
-on-path shapes (an authorization entry and a `HashIdPreimage`).
-
-```sh
-# Full suite with allocation stats
-go test -run '^$' -bench . -benchmem -count=1 .
-
-# One arm
-go test -run '^$' -bench 'BenchmarkAuthorizeEntry/delegates' -benchmem .
-```
-
-CI runs the same command and gates on **allocs/op and B/op** only, via:
-
-```sh
-go test -run '^$' -bench . -benchmem -count=1 . | tee /tmp/bench.out
-go run ./scripts/checkbench /tmp/bench.out testdata/bench/budgets.json
-```
-
-`ns/op` is reported for humans in PRs (with the machine it came from) but never
-fails the build: wall-clock on a shared runner is noise. Allocation counts are
-deterministic for a given Go version and are the regression signal.
-
-`testdata/bench/budgets.json` is the committed baseline. Signing-path budgets
-carry ~40% headroom over the measured values so a Go minor bump does not flake
-CI. If the checker fails:
-
-- If the increase is a bug, fix the bug; do not raise the budget.
-- If the increase is intentional, raise the budget in the **same commit** as
-  the change and say in the commit body which function got more expensive and
-  why that is acceptable.
-- Never lower a budget without a fresh local measurement on the machine named
-  in the commit body.
-
-When you add a benchmark, add a budget in the same commit. The checker prints
-`WARN … no budget` for any benchmark it sees without one, and
-`FAIL … benchmark not found` if a budgeted name is missing from the output —
-so a renamed benchmark cannot silently drop out of the gate.
-
-### Reproducing a budget failure locally
-
-A CI failure from the `bench` job is a `FAIL` line naming the benchmark and
-the budget it exceeded:
+A CI failure from the `bench` job is a `FAIL` line naming the operation and arm,
+the measured value, and the committed baseline, with the benchmark path on the
+following line:
 
 ```
-FAIL BenchmarkXDRCopy/entry   allocs/op 26 > budget 23; B/op 1632 > budget 1250
-```
+
+FAIL verification/delegates allocs/op 49 > baseline 10 benchmark
+BenchmarkVerifyEntry/delegates (143581 ns/op)
+
+````
 
 The two commands above, run from the repository root, reproduce it locally —
-`checkbench` exits 1 exactly as CI does. Once you can see *which* benchmark
-regressed, find out *where* the allocations come from:
+`checkbench` exits 1 exactly as CI does. Once you can see _which_ operation and
+arm regressed, find out _where_ the allocations come from:
 
 ```sh
 go test -run '^$' -bench BenchmarkXDRCopy -benchmem -count=1 -memprofile /tmp/mem.out .
 go tool pprof -alloc_objects -top /tmp/mem.out   # rank by number of allocations
 go tool pprof -alloc_space  -top /tmp/mem.out    # rank by bytes
-```
+````
 
-The signing-path entries (`AuthorizeEntry`, `AuthorizeAll`) also include
-ed25519 signing and SHA-256; `BenchmarkXDRCopy` isolates the deep copy, so a
-regression that moves both almost always starts in `internal/xdrcopy`.
+The signing-path entries (`AuthorizeEntry`, `AuthorizeAll`) also include ed25519
+signing and SHA-256; `BenchmarkXDRCopy` isolates the deep copy, so a regression
+that moves both almost always starts in `internal/xdrcopy`.
 
-The `BenchmarkXDRCopy` budgets are deliberately tighter than the ~40%
-policy: they sit **below** what a copy cost before the round-trip buffers
-were pooled (issue #108), so reverting that pooling fails this gate instead
-of only a local run. If they fail after a change that never touched
-`internal/xdrcopy`, profile with the commands above before moving the
-number, and if the new cost is justified, raise it in the same commit with
-the measurement in the body.
+The `BenchmarkXDRCopy` budgets are deliberately tighter than the ~40% policy:
+they sit **below** what a copy cost before the round-trip buffers were pooled
+(issue #108), so reverting that pooling fails this gate instead of only a local
+run. If they fail after a change that never touched `internal/xdrcopy`, profile
+with the commands above before moving the number, and if the new cost is
+justified, raise it in the same commit with the measurement in the body.
 
 ## Verifying README snippets compile
 
@@ -281,18 +340,18 @@ real, compiling source file in `internal/readmesnippets/`, between a
 `// snippet:start <name>` and `// snippet:end <name>` comment pair.
 `TestReadmeSnippetsMatchTheirSource` in `readme_test.go` at the repository root
 asserts the fenced code block in README.md is byte-identical (modulo
-tabs-vs-spaces) to that marked region. The guides under `docs/` —
-`passkeys.md`, `migrating.md` — are checked the same way by
+tabs-vs-spaces) to that marked region. The guides under `docs/` — `passkeys.md`,
+`migrating.md` — are checked the same way by
 `TestGuideSnippetsMatchTheirSource`.
 
 This means two different things can fail, and the test names which:
 
 - **The snippet source stops compiling.** It is an ordinary package with no
-  build tag, so `go build ./...` and `go vet ./...` — which CI already runs
-  on every push — catch this like any other compile error, naming the file
-  and line.
-- **The README drifts from its source**, for example a hand-edit to the
-  fenced block without updating `internal/readmesnippets/`, or the reverse.
+  build tag, so `go build ./...` and `go vet ./...` — which CI already runs on
+  every push — catch this like any other compile error, naming the file and
+  line.
+- **The README drifts from its source**, for example a hand-edit to the fenced
+  block without updating `internal/readmesnippets/`, or the reverse.
   `TestReadmeSnippetsMatchTheirSource` fails and prints both texts.
 
 To reproduce either failure locally:
@@ -302,21 +361,20 @@ go build ./...                        # catches a snippet that no longer compile
 go test -run TestReadmeSnippets -v .  # catches README/source drift, naming the snippet
 ```
 
-To change an example, edit the marked region in
-`internal/readmesnippets/*.go` and copy it verbatim (as, or converted from,
-tabs) into the matching fenced block in README.md. Never edit the fenced
-block alone: it is not the source of truth, and the drift test will fail on
-the next run.
+To change an example, edit the marked region in `internal/readmesnippets/*.go`
+and copy it verbatim (as, or converted from, tabs) into the matching fenced
+block in README.md. Never edit the fenced block alone: it is not the source of
+truth, and the drift test will fail on the next run.
 
 ## Protocol version matrix
 
-`ArmProtocolVersion` (`protocolmatrix.go`) and the README's "Protocol
-version support" table both claim the same thing — which Stellar protocol
-version each credential arm requires — sourced from each arm's CAP
-preamble (CAP-46-11 for the source-account and legacy arms, CAP-71-01 and
-CAP-71-02 for V2 and the delegates arm). `TestArmProtocolVersionMatchesTheReadme`
-in `protocolmatrix_test.go` parses the README table and fails if its
-numbers disagree with `ArmProtocolVersion`, and `TestArmProtocolVersionMatchesTheCAPs`
+`ArmProtocolVersion` (`protocolmatrix.go`) and the README's "Protocol version
+support" table both claim the same thing — which Stellar protocol version each
+credential arm requires — sourced from each arm's CAP preamble (CAP-46-11 for
+the source-account and legacy arms, CAP-71-01 and CAP-71-02 for V2 and the
+delegates arm). `TestArmProtocolVersionMatchesTheReadme` in
+`protocolmatrix_test.go` parses the README table and fails if its numbers
+disagree with `ArmProtocolVersion`, and `TestArmProtocolVersionMatchesTheCAPs`
 pins `ArmProtocolVersion` itself to the values read directly from the CAPs.
 
 To reproduce a failure locally:
@@ -325,9 +383,9 @@ To reproduce a failure locally:
 go test -run TestArmProtocolVersion -v .
 ```
 
-Changing a protocol version claim means updating both `protocolmatrix.go`
-and the README table together, in the same commit, and citing the CAP text
-that justifies the change — never editing one side to make the test pass.
+Changing a protocol version claim means updating both `protocolmatrix.go` and
+the README table together, in the same commit, and citing the CAP text that
+justifies the change — never editing one side to make the test pass.
 
 ## GitHub Actions are pinned to commit SHAs
 
@@ -337,18 +395,146 @@ mutable tag like `@v7`. A major-version tag can be retagged to point at a
 different commit; pinning to the SHA means a compromised or retagged action
 cannot silently start running with this repository's CI permissions.
 
-Dependabot (`.github/dependabot.yml`) watches the `github-actions` ecosystem
-and opens a PR updating both the SHA and its version comment together when a
-new release comes out, so the two can never drift apart. To pin a new action
-by hand, resolve the tag to a commit first:
+`TestWorkflowActionsArePinnedBySHA` in
+[`internal/doccheck/workflows_test.go`](internal/doccheck/workflows_test.go)
+enforces this: any remote reference without a 40-character SHA and a `# vX.Y.Z`
+comment fails `go test ./...` with the workflow file and line named. Local `./…`
+actions and reusable workflows are exempt, since they resolve to this
+repository's own checkout.
+
+Dependabot (`.github/dependabot.yml`) watches the `github-actions` ecosystem and
+opens a PR updating both the SHA and its version comment together when a new
+release comes out, so the two can never drift apart. To pin a new action by
+hand, resolve the tag to a commit first:
 
 ```sh
 git ls-remote --tags https://github.com/<owner>/<repo> | grep 'refs/tags/v7$'
 ```
 
-Use the first column's SHA (for an *annotated* tag, `git ls-remote` also
-prints a `refs/tags/v7^{}` line — use that dereferenced commit SHA, not the
-tag object's own SHA).
+Use the first column's SHA (for an _annotated_ tag, `git ls-remote` also prints
+a `refs/tags/v7^{}` line — use that dereferenced commit SHA, not the tag
+object's own SHA).
+
+### Dependabot update policy
+
+`.github/dependabot.yml` covers every dependency manifest in the repository: the
+root Go module and every nested module under `adapters/`, `examples/`,
+`integrations/`, `mutation/`, and `server/`; every `package.json` lockfile; the
+`e2e/contracts/` Cargo workspace root (which covers its member contracts) plus
+the other Rust crates; both Python projects; the JVM Maven project; and the
+GitHub Actions used by workflows. Dependabot does not discover nested Go modules
+or Cargo workspace members from the root, so a new module or package directory
+must be added to the config in the same PR that adds it.
+`TestDependabotCoversEveryManifestDirectory` in
+[`internal/doccheck/dependabot_test.go`](internal/doccheck/dependabot_test.go)
+fails on any uncovered or stale entry.
+
+Groups follow one rule at every ecosystem entry:
+
+- **Routine version updates are grouped per module/package directory.** Wildcard
+  groups carry `update-types: [minor, patch]` and `applies-to: version-updates`,
+  so major updates cannot hide inside a group.
+- **Major updates remain individual PRs and require human review.** Read the
+  changelog and the failing or changed checks before merging.
+- **Security updates are never grouped.** Every group is declared
+  `applies-to: version-updates`; advisory-driven security PRs arrive
+  individually with the GitHub security label and require human review of the
+  advisory and release notes. They are not auto-merged and are not swept into a
+  routine group.
+- **Grouped routine minor/patch updates may merge once all required checks are
+  green.** They are kept to one ecosystem and module per group because grouping
+  hides individual changelogs; if a group touches a protected path or changes
+  behavior a check cannot prove, split it or review it by hand. The repository
+  has no auto-merge enabled: a maintainer merges after green checks.
+- **Rust and Python reference pins are deliberate.** `@stellar/stellar-sdk` in
+  `testdata/gen` and `testdata/differential`, and `stellar-sdk` and `xdrlib3` in
+  `testdata/parity-python`, are ignored. A bump changes the reference
+  implementation used to prove byte parity, so it must update the pin,
+  generator/verifier constants, regenerated vectors or parity output, and
+  explain every changed byte in the commit body — never merge a Dependabot PR
+  for these dependencies.
+- **`github/codeql-action` is grouped as a version-only group.** Its `init` and
+  `analyze` steps must run the same release; Dependabot otherwise opens one PR
+  per action path and each PR leaves the workflow half-updated. The
+  `codeql-action` group moves the paths together in one version-update PR.
+  Security updates for the action remain ungrouped like every other security
+  update, so an advisory is individually visible and reviewed.
+  `TestDependabotGroupsRoutineUpdatesAndLeavesSecurityUngrouped` and
+  `TestDependabotGroupValidationRejectsUnsafeGroups` enforce these constraints.
+
+## Editing a workflow
+
+Two things about `.github/workflows/*.yml` that are easy to get wrong, because
+neither produces an error.
+
+**A `paths:` filter produces no check at all**, not a skipped one. A workflow
+that does not match is simply absent from the pull request, so a failure in it
+is invisible during review and is inherited by `main` on merge. That is how
+`spellcheck` stayed red across three merges: #286 added a word to this file, the
+workflow is `paths:`-filtered, and there was no row to look at. An `if:`-gated
+_job_ still reports a row; a `paths:`-filtered _workflow_ does not.
+
+So when you check whether a branch is green, list runs per workflow rather than
+reading the pull request's checks:
+
+```sh
+for f in .github/workflows/*.yml; do
+  gh run list --branch main --workflow "$(basename "$f")" --limit 1 \
+    --json conclusion,headSha,displayTitle
+done
+```
+
+**Every filtered workflow trigger must include its workflow's own path.** The
+root Go test
+[`TestPathFilteredWorkflowsIncludeTheirOwnPath`](workflow_paths_test.go) parses
+each workflow and fails when any `paths:` list omits its own path. Without that
+line a change to a workflow cannot validate itself: #294 changed only
+`ci-adapters.yml`, matched nothing in that workflow's own filter, and landed on
+`main` with its new job never having run once. If you add a workflow with a
+`paths:` filter, include its own path in every filtered event.
+
+### Release attestations and signatures
+
+Every release artifact is attested and signed, and the way to check that is a
+script rather than prose, so it can run in CI:
+
+- `scripts/verify-release.sh` verifies a downloaded release: every binary
+  against its `.sigstore.json` bundle (cosign, keyless) and its build provenance
+  attestation (`gh attestation verify`), every attached `.spdx.json` SBOM
+  against its SBOM attestation, and the container image digest the release
+  names. `--tamper-demo` flips one byte in a verified binary and requires
+  **both** paths to reject the copy, because a check nobody has seen reject
+  something is not evidence.
+- The `verify-release` job in `.github/workflows/release.yml` runs the script
+  against the release it just published, so a release whose assets do not verify
+  stays red instead of being announced.
+- `.github/workflows/verify-release.yml` re-runs it weekly against the newest
+  release that carries bundles (releases from before the scheme are skipped with
+  a message, not failed). Its `self_test` dispatch input builds a throwaway
+  binary from any ref and runs the same script plus the tamper demo on the run's
+  own OIDC identity — that is the evidence to attach to a pull request that
+  touches this scheme:
+
+  ```sh
+  gh workflow run verify-release.yml --repo <owner>/soroauth-go \
+    --ref <branch> -f self_test=true
+  ```
+
+The tag also publishes `@soroauth/node`. `release.yml`'s `node-prebuilds` job
+calls `ci-node.yml` on the tagged commit, and `npm-node` refuses to publish
+unless all four platform pairs (`linux-x64`, `linux-arm64`, `darwin-x64`,
+`darwin-arm64`) are present and each binary's header matches the directory it is
+in, then runs `npm publish --provenance --access public`. Nothing in
+`bindings/node` is published from a branch, so a release always carries the
+prebuilds for the commit the tag names.
+
+Signing is keyless: the certificate comes from the workflow's GitHub OIDC
+identity, so no key exists in CI to leak or rotate. The flip side is that an
+action added to a job that can mint an OIDC token in these workflows runs with
+that identity and writes attestations under it, which is one more reason every
+new action must be SHA-pinned as described above — and why the verification
+commands in the README and in `scripts/verify-release.sh` pin the _identity_
+(this repository's workflow at a tag), not a key.
 
 ## Golden vectors
 
@@ -372,342 +558,111 @@ There are two generators, because there are two things being proven:
   so there is no CAP to cite and the evidence is a real wallet library's output
   instead.
 
+If you discover a vector discrepancy (e.g. the Go output does not match the JS
+SDK), **do not edit the vector by hand**. Instead, open a new issue using the
+"Vector discrepancy report" template at
+`.github/ISSUE_TEMPLATE/vector-discrepancy.md`. This template collects both
+encodings, both implementation versions, the vector name, and the command that
+produced the disagreement. Prominently states that no vector may be edited by
+hand. Route to maintainers at the appropriate severity.
+
 To change them, change the generator:
 
 ```sh
 cd testdata/gen
 npm ci
 node gen.mjs
-node gen-passkey.mjs
+
+# Run the drift check (compares Go output against vectors)
+make vectors-check
 ```
 
-Then commit the regenerated files together with the generator change.
+**Important**: The generator refuses to run if the loaded SDK version is not
+exactly `17.1.0`. The `sdk` field in each generated JSON records the actual
+version loaded.
 
-### Versioning the vector schema and reproducing failures
+## Running Tests
 
-Every golden vector carries an explicit `schema_version` field (currently `1`). The loader (`golden_test.go`) explicitly checks this version and rejects any unknown or missing schema version rather than guessing or ignoring removed/reinterpreted fields.
+```bash
+# Run all unit tests (no network)
+go test ./...
 
-- **Bumping the version:** When a protocol change or schema evolution requires altering the structure of golden vectors, increment `schema_version` in both the generator (`testdata/gen/gen.mjs`) and all committed vector JSON files under `testdata/vectors/`, and update the expected version check in `golden_test.go`.
-- **Reproducing a failure locally:** If a vector fails schema validation or drifts from the reference implementation, run `go test -run TestGoldenVectors` (or `make vectors-check`) from the repository root. The test suite will fail loudly, naming the vector and the exact mismatch or unsupported schema version.
+# Run the README snippet test specifically
+go test -run TestReadmeSnippetsMatchTheirSource -v
 
-If a vector disagrees with the Go code, the Go code is wrong until proven
-otherwise. If you believe the vector itself is wrong, stop and open an issue
-saying why, with the protocol reference — do not change it to make a test pass.
+# Run e2e tests (requires testnet RPC)
+go test -tags e2e ./e2e/...
 
-Each generator refuses to run against a library other than the version it is
-pinned to, since a vector from another build is not evidence about this one.
-`gen-passkey.mjs` additionally records the `@stellar/stellar-sdk` version
-`smart-account-kit` resolved and refuses a mismatch, and
-`passkey_golden_test.go` asserts both the inner signature map and the library's
-complete output, so the one-element vector `smart-account-kit` wraps its map in
-is pinned rather than assumed.
-
-## Shared fixture deployment harness & running e2e tests
-
-The e2e test suite provides a shared fixture deployment harness (`deployAndFundFixture` on the test `harness`) so individual contract fixtures do not reimplement deployment and funding logic.
-
-To deploy and fund any contract fixture in your own scenarios or local debugging:
-
-```go
-deployer := h.newAccount(t, "deployer")
-wasmBytes := wasmPath("modular_account")
-contractID := h.deployAndFundFixture(t, deployer, wasmBytes, constructorArgs...)
+# Run the vet check
+go vet ./...
 ```
 
-## Running the e2e tests
+## Running the E2E tests
 
-```sh
-cd e2e/contracts && stellar contract build
-cd ../.. && go test -tags e2e -v ./e2e/...
-```
+E2E tests (build tag `e2e`) interact with Stellar testnet. Each scenario:
 
-They run against testnet by default; `SOROAUTH_RPC_URL` points them elsewhere.
-Accounts are generated at runtime and funded by friendbot. A full run takes
-about three minutes.
+1. Funds accounts via friendbot
+2. Reads the RPC URL from `SOROAUTH_RPC_URL` (default:
+   `https://soroban-testnet.stellar.org`)
+3. Verifies the RPC is reachable with a live call
+4. Builds, signs, and submits a transaction
+5. Polls until the transaction is done
+6. Logs the transaction hash, ledger, credential arm, and explorer link
+7. Appends results to `e2e/RESULTS.md`
 
-`e2e/RESULTS.md` is written by a run and only when every scenario ran. Commit it
-only from a real, complete run — it is what the README's testnet claims point
-at.
+**Scenarios**:
 
-See [e2e/README.md](e2e/README.md) for what each scenario proves and why the two
-rejection scenarios exist.
+- **A**: Legacy arm signing accepted live
+- **B**: V2 arm accepted live
+- **C**: `AccountMultiSigner` accepted live
+- **D**: Delegates arm accepted live
+- **E**: Host rejects unregistered delegate
+- **F-I**: Session keys and M-of-N delegation fixtures
+- **J-Q**: Passkey signing scenarios
+- **L-N**: Expiration and nonce replay scenarios
 
-## Scheduled e2e runs (CI)
+Results are stored in `e2e/RESULTS.md` with date and protocol version.
 
-A GitHub Actions workflow (`.github/workflows/e2e.yml`) runs the e2e suite on a
-schedule (every 6 hours) and on `workflow_dispatch`. This catches testnet resets,
-protocol upgrades, and RPC changes that would otherwise break the suite silently
-between releases.
+## Commit Format
 
-- The workflow **does not** commit `e2e/RESULTS.md` automatically — that remains
-  a deliberate act from a verified local run.
-- On scheduled failure, the workflow opens a GitHub issue with the run details
-  so the regression is visible without digging through logs.
-- To reproduce a scheduled failure locally:
-  ```sh
-  export SOROAUTH_RPC_URL=https://soroban-testnet.stellar.org
-  go test -tags e2e -v ./e2e/...
-  ```
-
-## Parity reports
-
-The e2e suite writes a machine-readable `parity-report.json` alongside
-`RESULTS.md`, listing every scenario with its vector id, implementation,
-verdict and observed credential arm, so a parity regression can be read by a
-tool rather than by eye.
-
-`TestParityReportRegression` checks that report's shape: a non-zero scenario
-count, and a vector id and verdict on every entry. It needs no network — when
-no live report is present it reads the committed fixture at
-`e2e/testdata/parity_regression.json` — so it runs in CI as a step of the `vet
-and test` job, and a regression fails the build rather than only a local run:
-
-```sh
-go test -tags e2e -run TestParityReportRegression ./e2e
-```
-
-To debug a failure, inspect the generated `parity-report.json` in the
-repository root after a full e2e run; it carries the per-scenario verdicts the
-test is asserting over.
-
-## Coverage reporting (CI)
-
-The `coverage` job in `.github/workflows/ci-go.yml` measures test coverage,
-enforces a floor of **60%**, and publishes the report via Codecov. It runs on
-push to `main` and on demand, not on pull requests: pull requests carry only the
-three checks the branch ruleset requires.
-
-- Run locally to check your coverage before pushing:
-  ```sh
-  go test -coverprofile=coverage.out -covermode=atomic ./...
-  go tool cover -func=coverage.out | awk '/total/{print $3}'
-  ```
-- The floor is 60%, and it is a floor set below a measured total rather than an
-  aspiration. The 80% it replaced never passed: every push to `main` while it
-  was in place reported around 62% and failed. Raise it as tests are added;
-  never lower it without a fresh measurement named in the commit body. The
-  number in the job (`floor=60`) is the authority; this document follows it.
-- The report is visible in the CI logs and on Codecov without digging through
-  artifacts.
-
-## Property-based tests
-
-The address package includes property-based tests using [gopter](https://github.com/leanovate/gopter).
-These tests generate thousands of random G... and C... addresses and verify:
-
-- ParseAddress/FormatAddress round-trips for both address types
-- XDR encoding stability across round-trips
-- Rejection of invalid inputs (muxed addresses, secret seeds, liquidity pools,
-  claimable balances, malformed base32, corrupted checksums, truncated addresses,
-  empty strings)
-
-### Running property tests locally
-
-```sh
-# Run the full property test suite (1000 iterations per property)
-go test -run TestParseAddressFormatAddressProperty -v ./...
-
-# Run the deterministic subset (100 iterations, fixed seed for CI reproducibility)
-go test -run TestParseAddressFormatAddressDeterministic -v ./...
-
-# Run the complementary XDR-level tests
-go test -run 'TestParseAddressWithRandomXDR|TestFormatAddressRejectsInvalidXDR' -v ./...
-```
-
-### Reproducing a property test failure
-
-If a property test fails, the output will show the seed and the generated value
-that causes the failure. To reproduce:
-
-```sh
-# 1. Note the seed from the failure output (e.g., "failed with initial seed: 12345")
-# 2. Run with that seed:
-go test -run TestParseAddressFormatAddressProperty -v -count=1 ./... 2>&1 | head -50
-
-# Or run the deterministic test which uses a fixed seed:
-go test -run TestParseAddressFormatAddressDeterministic -v ./...
-```
-
-Similarly, to run and reproduce expiration and signature consistency property tests for `AuthorizeEntry` across all address arms and delegate tree depths:
-
-```sh
-go test -run TestAuthorizeEntryExpirationProperty -v ./...
-```
-
-The deterministic test (`TestParseAddressFormatAddressDeterministic`) runs a
-fixed set of 100 iterations per property with seed `0xDEADBEEF` and is the one
-executed in CI. If it passes locally but the full property test fails, the
-failure is in the extended search space — increase `MinSuccessfulTests` in the
-deterministic test to narrow it down.
-
-### Fuzzing ValidateDelegateOrder
-
-`FuzzValidateDelegateOrder` in `delegates_test.go` feeds arbitrary bytes to the
-XDR decoder and, for anything that decodes to an entry, asserts that
-`ValidateDelegateOrder` neither panics nor accepts a delegate array that is
-mis-ordered or carries a duplicate at one level. Its seed corpus is built from a
-golden vector, a hand-built well-formed tree, and that tree with one delegate
-address overwritten to duplicate its sibling.
-
-The seeds are constructed with `f` passed to the test helpers, which take
-`testing.TB`. Do not build a `&testing.T{}` literal to satisfy them: it is an
-uninitialised struct, so `Helper()` and `Fatalf()` on it panic instead of
-reporting, and a seed that failed to build would take the whole target down
-rather than failing it.
-
-The fuzz run itself is not a pull-request check — 30 seconds of fuzzing per push
-would slow every review for a target whose job is to find inputs over time. It
-runs on push to `main` and on demand, as the `fuzz` job in
-`.github/workflows/ci-go.yml`. What a pull request does exercise is the seed
-corpus, through the ordinary `go test ./...`.
-
-To run it locally:
-
-```sh
-go test -run='^$' -fuzz=FuzzValidateDelegateOrder -fuzztime=30s .
-
-### Fuzzing
-
-The library includes fuzz tests for `Inspect` (`FuzzInspect` in `inspect_test.go`) to ensure arbitrary byte sequences never panic and always return either a valid `EntryInfo` or an error, never a half-populated struct alongside an error.
-
-#### Running fuzz tests locally
-
-```sh
-go test -run=^$ -fuzz=FuzzInspect -fuzztime=30s .
-```
-
-If a fuzz test fails, Go writes the failing input corpus item to a subdirectory under `testdata/fuzz/`. To reproduce or debug a captured failure:
-
-```sh
-go test -run=FuzzInspect/testdata/fuzz/FuzzInspect/<seed-name> .
-```
-
-### The fuzz seed corpus
-
-`FuzzValidateDelegateOrder`'s seed corpus is generated from the golden vectors,
-which are the entries this library is proven against: every credential arm, a
-sub-invocation tree, a create-contract invocation, the int64 nonce edges, and
-three delegate shapes including one address at two nesting depths. Seeding from
-real entries means the fuzzer's mutations start inside the space of things that
-decode, rather than spending its budget discovering what a valid entry looks
-like.
-
-Regenerate it from the repository root:
-
-```sh
-go run ./cmd/gencorpus
-```
-
-The seeds land in `testdata/fuzz/FuzzValidateDelegateOrder/`. That path is not a
-choice: Go reads a target's seed corpus from `testdata/fuzz/<TargetName>` and
-nowhere else, and each file must be in Go's corpus format (a
-`go test fuzz v1` header, then one Go literal per fuzz argument) or it fails the
-package's tests instead of being skipped. `gencorpus` writes the decoded entry
-bytes, since the target's argument is the `[]byte` it passes to
-`UnmarshalBinary`.
-
-Every seed is run by the ordinary suite, as a named subtest — no `-fuzz` flag
-needed, so a seed that starts failing fails `go test ./...`:
-
-```sh
-go test -run FuzzValidateDelegateOrder -v .
-```
+Follow conventional commits, lowercase and imperative:
 
 ```
-=== RUN   FuzzValidateDelegateOrder/v2_sub_invocations_0
---- PASS: FuzzValidateDelegateOrder (0.01s)
+feat(authorize): add ForAddress option for delegate nodes
+test(golden): add vector 9 byte-for-byte verification
+docs(readme): add quickstart 20-line example
+ci: add golden drift check job
+chore: pin js reference SDK to 17.1.0
 ```
 
-The generator is deterministic, so CI regenerates the corpus and fails on drift,
-the same way it does for the vectors themselves. Do not hand-edit a seed: change
-the vectors or the generator and regenerate.
+No force-pushes. Never commit secrets. Test keys are derived from public labels.
 
-For the fuzz *run* — the part that searches for new inputs — see the `fuzz` job
-in `.github/workflows/ci-go.yml`, which runs on push to `main` and on demand
-rather than on pull requests.
+## Vector Generation Workflow
 
-### Capturing regressions
+1. Run `make vectors` to regenerate `testdata/vectors/*.json`
+2. Run `make vectors-check` to verify Go output matches vectors
+3. If drift is detected, investigate the Go code change and update vectors if
+   protocol-approved
+4. Commit all changes (vectors, go.mod, go.sum, README.md, readme_test.go)
 
-If a property test discovers a bug, capture the failing input as a regression
-fixture in `address_test.go` by adding a new table entry to
-`TestParseAddressRejects` or `TestParseAddressFormatAddressRoundTrip` with the
-exact address string that triggered the failure. This ensures the specific
-case remains covered even if the property test parameters change.
-
-## Doc comments on exported identifiers
-
-Every exported const, var, type, func, and method on an exported type needs a
-doc comment. `internal/doccheck` enforces this: it walks the module's
-first-party packages (skipping `adapters/walletsdk`, which is a nested module
-checked by its own CI job) and fails on any exported identifier with none.
-`TestRoot_RepoIsClean` in `internal/doccheck/doccheck_test.go` runs it as part
-of the normal suite, so `go test ./...` fails the same way CI does.
-
-Reproduce a failure locally:
-
-```
-go test ./internal/doccheck/... -run TestRoot_RepoIsClean -v
-```
-
-Each line names the file, the line, and the identifier. A const or var block
-can be documented either per entry or with one comment above the block (both
-count); a method only needs a doc comment when its receiver type is itself
-exported, since a method on an unexported type is not reachable through
-godoc.
-
-## What a change needs
-
-- **Tests that can fail.** A test that passes for the wrong reason is worse than
-  no test, because it reads as evidence. Two of this repo's own tests were
-  originally written that way and had to be fixed: a rejection scenario that
-  asserted only "the transaction failed" was passing while the transaction ran
-  out of instructions and never reached the check it was supposedly about. If
-  you add a test that expects a failure, assert *which* failure.
-- **A test that proves the guard bites.** Where practical, break the thing
-  deliberately, confirm the test fails, and say so in the commit message. Do not
-  commit the break.
-- **No mutation of caller input.** Every function returning a modified entry
-  deep-copies first and has a test proving the input's bytes are unchanged.
-- **Errors that name the sentinel.** Wrap with
-  `fmt.Errorf("soroauth: <operation>: %w", err)` and match with `errors.Is`.
-- **Context is checked and passed down, never dropped.** Every exported
-  function that takes a `context.Context` as its first parameter must check
-  `ctx.Err()` before doing work — so a cancelled context fails closed even on
-  a path that never reaches a signer (a source-account entry, an empty
-  batch) — and must pass that same context, unchanged, to every call that can
-  block or produce a signature, in particular `Signer.Sign`. Every such
-  function has a cancellation test that asserts `context.Canceled` and that
-  the signer was not invoked; add one for any new context-taking function.
-- **Fail closed.** Where the protocol or the caller's intent is ambiguous,
-  refuse and return an error rather than guess. Say which reading you chose in
-  the commit message.
-- **Cited protocol claims.** Any statement about host behaviour in a doc
-  comment, README or commit message needs a source — the CAP, the
-  `rs-soroban-env` file and function, or the SDK file and line. Not memory.
-
-## Commit format
-
-Conventional commits, lowercase and imperative:
-
-```
-feat(authorize): sign delegate nodes by address
-test(golden): cover delegate vectors
-docs(readme): write readme
-ci: add golden drift job
-```
-
-One logical unit per commit — a function and its tests, one CLI subcommand, one
-document. Commit bodies carry the evidence: the command you ran and its real
-output, or the file and line you read.
-
-A commit that corrects an earlier wrong claim or wrong code is its own commit,
-and its body says what was wrong, how it was found, and what changed.
-
-## Security
-
-Do not open a public issue for a signature-correctness or key-handling bug. See
-[SECURITY.md](SECURITY.md).
+**Never edit a golden vector by hand** - it constitutes a wire-format
+regression.
 
 ## License
 
-By contributing you agree your contributions are licensed under Apache-2.0.
+This project is Apache-2.0 licensed. See `LICENSE` for details.
+
+## No per-file license headers
+
+The repository-wide [LICENSE](LICENSE) applies to source files. They do not
+carry individual license headers by design.
+
+## Security Issues
+
+Report security issues via GitHub Security Advisories. Do not create public
+issues for security bugs. The scope includes signature-correctness bugs
+(critical), not documentation improvements or feature requests.
+
+## Questions?
+
+Open an issue or start a discussion in the GitHub repository.

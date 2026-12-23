@@ -16,9 +16,8 @@ import (
 
 const testKeyVersion = "projects/test/locations/global/keyRings/r/cryptoKeys/k/cryptoKeyVersions/1"
 
-// testKeypair derives a deterministic keypair from a public label, matching the
-// rest of the repository's test keys. These are public test keys and are never
-// funded.
+// testKeypair derives a public test keypair from a label; see
+// CONTRIBUTING.md#deterministic-test-keys.
 func testKeypair(t *testing.T, label string) *keypair.Full {
 	t.Helper()
 	seed := sha256.Sum256([]byte(label))
@@ -209,4 +208,26 @@ func mustRawKey(t *testing.T, address string) []byte {
 		t.Fatalf("%q is not an account address", address)
 	}
 	return parsed.AccountId.Ed25519[:]
+}
+
+// TestNewSignerRejectsATypedNilClient covers the trap that a plain
+// `client == nil` check misses.
+//
+// A caller writing `var client *kms.KeyManagementClient` and passing it hands
+// over an interface with a concrete type and a nil value. That is not equal to
+// nil, so the constructor used to accept it and return a signer that panicked
+// later, inside Sign, at the moment it was asked to authorize a transaction.
+func TestNewSignerRejectsATypedNilClient(t *testing.T) {
+	kp, err := keypair.Random()
+	if err != nil {
+		t.Fatalf("random keypair: %v", err)
+	}
+
+	var client *fakeKMS // typed nil, not a nil interface
+
+	if _, err := NewSigner(kp.Address(), testKeyVersion, client); err == nil {
+		t.Fatal("NewSigner accepted a typed-nil client; it would panic during Sign instead")
+	} else if !errors.Is(err, soroauth.ErrMissingSigner) {
+		t.Errorf("error %v does not wrap ErrMissingSigner", err)
+	}
 }

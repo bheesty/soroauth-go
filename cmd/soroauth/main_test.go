@@ -2,9 +2,13 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 
@@ -20,6 +24,7 @@ type vectorFile struct {
 	ValidUntilLedger  uint32 `json:"valid_until_ledger"`
 	PreWrapEntryXDR   string `json:"pre_wrap_entry_xdr"`
 	UnsignedEntryXDR  string `json:"unsigned_entry_xdr"`
+	SignedEntryXDR    string `json:"signed_entry_xdr"`
 	PreimageXDR       string `json:"preimage_xdr"`
 	PayloadHex        string `json:"payload_hex"`
 	Delegates         []struct {
@@ -94,6 +99,72 @@ func TestRunHelp(t *testing.T) {
 	}
 }
 
+func TestSubcommandErrorsNeverPrintEnvironmentSecret(t *testing.T) {
+	if len(cliSubcommands) == 0 {
+		t.Fatal("no CLI subcommands registered; secret-leak coverage would pass vacuously")
+	}
+	secret := vectorKeypair(t, "soroauth-issue-447-distinctive-secret").Seed()
+	env := map[string]string{"SOROAUTH_TEST_SECRET": secret}
+	names := make([]string, 0, len(cliSubcommands))
+	for name := range cliSubcommands {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	assertSecretAbsent := func(t *testing.T, stdout, stderr string, err error) {
+		t.Helper()
+		for label, output := range map[string]string{
+			"stdout": stdout,
+			"stderr": stderr,
+			"error":  errorText(err),
+		} {
+			if strings.Contains(output, secret) {
+				t.Errorf("%s leaked the test seed", label)
+			}
+		}
+	}
+
+	t.Run("usage errors across dispatcher", func(t *testing.T) {
+		for _, name := range names {
+			t.Run(name, func(t *testing.T) {
+				stdout, stderr, err := runCLIEnv(t, env, name, "--soroauth-test-unknown-flag")
+				if err == nil {
+					t.Fatal("invalid flag unexpectedly succeeded")
+				}
+				assertSecretAbsent(t, stdout, stderr, err)
+			})
+		}
+	})
+
+	t.Run("sign decode error", func(t *testing.T) {
+		stdout, stderr, err := runCLIEnv(t, map[string]string{"SEED": secret},
+			"sign", "--entry", "not-base64", "--valid-until", "1234567",
+			"--network", "testnet", "--secret-env", "SEED")
+		if err == nil {
+			t.Fatal("malformed entry unexpectedly succeeded")
+		}
+		assertSecretAbsent(t, stdout, stderr, err)
+	})
+
+	t.Run("signing refusal", func(t *testing.T) {
+		v := loadVector(t, "v2_single_testnet")
+		stdout, stderr, err := runCLIEnv(t, map[string]string{"SEED": secret},
+			"sign", "--entry", v.UnsignedEntryXDR, "--valid-until", "1234567",
+			"--network", "testnet", "--secret-env", "SEED")
+		if err == nil {
+			t.Fatal("signing with a non-matching signer unexpectedly succeeded")
+		}
+		assertSecretAbsent(t, stdout, stderr, err)
+	})
+}
+
+func errorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
 // TestDecodeEntryRejectsOversizedInput proves the CLI uses the library's
 // bounded decoder rather than the SDK's unbounded-length helper, and that it
 // refuses before doing any base64 work (the input is not valid base64).
@@ -122,7 +193,7 @@ func TestResolveNetwork(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := resolveNetwork(tt.value)
+			got, err := resolveNetwork(context.Background(), tt.value, "", io.Discard, func(string) string { return "" }, func(context.Context, string) (string, error) { return "", fmt.Errorf("not called") })
 			if tt.wantErr {
 				if err == nil {
 					t.Fatalf("resolveNetwork(%q) succeeded, returning %q", tt.value, got)
@@ -508,7 +579,7 @@ func TestExitCodes(t *testing.T) {
 			name:     "inspect no entry",
 			args:     []string{"inspect"},
 			wantCode: ExitUsageError,
-			wantMsg:  "--entry is required",
+			wantMsg:  "--entry or --entries is required",
 		},
 		{
 			name:     "inspect malformed entry",
@@ -895,5 +966,113 @@ func TestCrossCompileNoTargets(t *testing.T) {
 	}
 	if out.Error == "" {
 		t.Error("JSON error object has empty error field")
+	}
+}
+
+// TestExplainError tests the explain-error subcommand with various credential types.
+func TestExplainError(t *testing.T) {
+	tests := []struct {
+		name      string
+		vector    string
+		wantError bool
+	}{
+		{
+			name:      "v2_single_testnet",
+			vector:    "v2_single_testnet",
+			wantError: false,
+		},
+		{
+			name:      "legacy_single_testnet",
+			vector:    "legacy_single_testnet",
+			wantError: false,
+		},
+		{
+			name:      "source_account_testnet",
+			vector:    "source_account_testnet",
+			wantError: false,
+		},
+		{
+			name:      "v2_sub_invocations",
+			vector:    "v2_sub_invocations",
+			wantError: false,
+		},
+		{
+			name:      "delegates_unsorted_with_nested",
+			vector:    "delegates_unsorted_with_nested",
+			wantError: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			v := loadVector(t, tt.vector)
+			_, stderr, err := runCLI(t, "explain-error", "--entry", v.UnsignedEntryXDR)
+			if err != nil && !tt.wantError {
+				t.Fatalf("explain-error failed: %v\nstderr: %q", err, stderr)
+			}
+			if !tt.wantError {
+				out, _, _ := runCLI(t, "explain-error", "--entry", v.UnsignedEntryXDR)
+				if out == "" {
+					t.Error("expected non-empty stdout from explain-error")
+				} else {
+					// Verify the output contains expected content
+					if !strings.Contains(out, "Credential type:") {
+						t.Errorf("stdout should contain 'Credential type:', got: %q", out)
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestExplainErrorJSON tests the explain-error --json flag.
+func TestExplainErrorJSON(t *testing.T) {
+	t.Run("v2_single_testnet", func(t *testing.T) {
+		v := loadVector(t, "v2_single_testnet")
+		stdout, _, err := runCLI(t, "explain-error", "--entry", v.UnsignedEntryXDR, "--json")
+		if err != nil {
+			t.Fatalf("explain-error --json failed: %v", err)
+		}
+		var result struct {
+			Entry     string `json:"entry,omitempty"`
+			PlainText string `json:"plain_text"`
+			JSON      string `json:"json,omitempty"`
+			Error     string `json:"error,omitempty"`
+			ErrorExit int    `json:"-"`
+		}
+		if err := json.Unmarshal([]byte(stdout), &result); err != nil {
+			t.Fatalf("stdout is not valid JSON: %v\nstdout: %q", err, stdout)
+		}
+		if result.Entry == "" {
+			t.Error("expected entry in JSON output")
+		}
+		if result.PlainText == "" {
+			t.Error("expected plain text in JSON output")
+		}
+	})
+}
+
+// TestExplainErrorMissingEntry tests that --entry is required.
+func TestExplainErrorMissingEntry(t *testing.T) {
+	_, _, err := runCLI(t, "explain-error")
+	if err == nil {
+		t.Fatal("expected error when no --entry given")
+	}
+	if ExitCode(err) != ExitUsageError {
+		t.Errorf("exit code %d, want %d", ExitCode(err), ExitUsageError)
+	}
+	if !strings.Contains(err.Error(), "--entry is required") {
+		t.Errorf("error should mention '--entry is required', got: %q", err.Error())
+	}
+}
+
+// TestExplainErrorUnknownCommand tests that unknown commands are rejected.
+func TestExplainErrorUnknownCommand(t *testing.T) {
+	_, _, err := runCLI(t, "explain-error", "frobnicate")
+	if err == nil {
+		t.Fatal("expected error for unknown subcommand after explain-error")
+	}
+	if ExitCode(err) != ExitUsageError {
+		t.Errorf("exit code %d, want %d", ExitCode(err), ExitUsageError)
 	}
 }

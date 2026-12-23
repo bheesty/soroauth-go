@@ -3,6 +3,7 @@ package soroauth
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
 	"errors"
 	"fmt"
@@ -153,7 +154,7 @@ func TestEd25519SignerRejectsItsOwnBadSignature(t *testing.T) {
 	if err == nil {
 		t.Fatalf("Sign accepted a corrupted signature, returning %+v", got)
 	}
-	if !errors.Is(err, ErrSignatureMismatch) {
+	if !sentinelIs(err, ErrSignatureMismatch) {
 		t.Errorf("error %q does not match ErrSignatureMismatch", err)
 	}
 	if got != (xdr.ScVal{}) {
@@ -172,7 +173,7 @@ func TestEd25519SignerWithoutAKeypair(t *testing.T) {
 	if err == nil {
 		t.Fatalf("Sign succeeded without a keypair, returning %+v", got)
 	}
-	if !errors.Is(err, ErrMissingSigner) {
+	if !sentinelIs(err, ErrMissingSigner) {
 		t.Errorf("error %q does not match ErrMissingSigner", err)
 	}
 }
@@ -209,7 +210,7 @@ func TestSignersHonourContextCancellation(t *testing.T) {
 
 	for name, signer := range signers {
 		t.Run(name, func(t *testing.T) {
-			if _, err := signer.Sign(ctx, xdr.HashIdPreimage{}, testPayload("x")); !errors.Is(err, context.Canceled) {
+			if _, err := signer.Sign(ctx, xdr.HashIdPreimage{}, testPayload("x")); !sentinelIs(err, context.Canceled) {
 				t.Errorf("error %v does not match context.Canceled", err)
 			}
 		})
@@ -249,7 +250,7 @@ func TestSignerContextCancellationIntegration(t *testing.T) {
 	})
 
 	_, err = signer.Sign(ctx, xdr.HashIdPreimage{}, testPayload("integration"))
-	if !errors.Is(err, context.Canceled) {
+	if !sentinelIs(err, context.Canceled) {
 		t.Errorf("expected context.Canceled from cancelled TCP integration signer, got %v", err)
 	}
 }
@@ -379,7 +380,7 @@ func TestAccountMultiSignerRejects(t *testing.T) {
 			if err == nil {
 				t.Fatalf("NewAccountMultiSigner succeeded, returning %+v", got)
 			}
-			if tt.wantErr != nil && !errors.Is(err, tt.wantErr) {
+			if tt.wantErr != nil && !sentinelIs(err, tt.wantErr) {
 				t.Errorf("error %q does not match the expected sentinel %q", err, tt.wantErr)
 			}
 			if tt.wantMsg != "" && !strings.Contains(err.Error(), tt.wantMsg) {
@@ -406,7 +407,7 @@ func TestAccountMultiSignerRejectsItsOwnBadSignature(t *testing.T) {
 	if err == nil {
 		t.Fatalf("Sign accepted a corrupted signature, returning %+v", got)
 	}
-	if !errors.Is(err, ErrSignatureMismatch) {
+	if !sentinelIs(err, ErrSignatureMismatch) {
 		t.Errorf("error %q does not match ErrSignatureMismatch", err)
 	}
 	if !strings.Contains(err.Error(), liar.Address()) {
@@ -471,7 +472,7 @@ func TestSignerFuncPropagatesErrors(t *testing.T) {
 		return xdr.ScVal{}, sentinel
 	})
 
-	if _, err := signer.Sign(context.Background(), xdr.HashIdPreimage{}, testPayload("x")); !errors.Is(err, sentinel) {
+	if _, err := signer.Sign(context.Background(), xdr.HashIdPreimage{}, testPayload("x")); !sentinelIs(err, sentinel) {
 		t.Errorf("error %v does not wrap the callback's error", err)
 	}
 }
@@ -518,7 +519,7 @@ func TestSignerRetryPolicy(t *testing.T) {
 	})
 
 	_, err = rejectionSigner.Sign(context.Background(), xdr.HashIdPreimage{}, testPayload("x"))
-	if !errors.Is(err, ErrSignatureMismatch) {
+	if !sentinelIs(err, ErrSignatureMismatch) {
 		t.Errorf("error %v does not wrap ErrSignatureMismatch", err)
 	}
 	if rejectionAttempts != 1 {
@@ -544,6 +545,61 @@ func TestSignerRetryPolicy(t *testing.T) {
 	}
 	if cancelAttempts != 1 {
 		t.Errorf("cancelAttempts = %d, want 1; should stop after context cancellation", cancelAttempts)
+	}
+}
+
+// TestIsSignatureRejection locks in the line between an error a retry could
+// clear and one it cannot. The distinction is the whole point of WithRetry:
+// "connection refused" is a transport fault worth retrying, while a refusal
+// the signer actually produced is not.
+func TestIsSignatureRejection(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"signature mismatch", fmt.Errorf("wrap: %w", ErrSignatureMismatch), true},
+		{"missing signer", fmt.Errorf("wrap: %w", ErrMissingSigner), true},
+		{"too many signatures", fmt.Errorf("wrap: %w", ErrTooManySignatures), true},
+		{"connection refused", errors.New("remote: sign: dial tcp: connection refused"), false},
+		{"connection reset", errors.New("remote: sign: connection reset by peer"), false},
+		{"remote server refusal", errors.New("remote: sign: server refused: signer refused: bad credentials"), true},
+		{"unsupported", errors.New("some unsupported operation"), false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := IsSignatureRejection(tt.err); got != tt.want {
+				t.Errorf("IsSignatureRejection(%v) = %t, want %t", tt.err, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestWithRetryRetriesConnectionRefused is the regression the e2e suite caught:
+// a "connection refused" transport error was classified as a rejection and
+// never retried, so a transient network fault failed the run outright.
+func TestWithRetryRetriesConnectionRefused(t *testing.T) {
+	address := testContractAddress(t, "soroauth-refused-contract")
+	var attempts int
+	signer := WithRetry(SignerFunc(address, func(_ context.Context, _ xdr.HashIdPreimage, _ [32]byte) (xdr.ScVal, error) {
+		attempts++
+		if attempts < 3 {
+			return xdr.ScVal{}, errors.New("dial tcp 127.0.0.1:8000: connect: connection refused")
+		}
+		return scBytes([]byte("ok")), nil
+	}), RetryConfig{
+		Attempts:       3,
+		InitialBackoff: time.Millisecond,
+		MaxBackoff:     10 * time.Millisecond,
+	})
+
+	if _, err := signer.Sign(context.Background(), xdr.HashIdPreimage{}, testPayload("x")); err != nil {
+		t.Fatalf("Sign returned an unexpected error: %v", err)
+	}
+	if attempts != 3 {
+		t.Errorf("attempts = %d, want 3; a connection-refused transport error must be retried", attempts)
 	}
 }
 
@@ -579,7 +635,7 @@ func TestSignerFuncWithoutACallback(t *testing.T) {
 	if err == nil {
 		t.Fatalf("Sign succeeded without a callback, returning %+v", got)
 	}
-	if !errors.Is(err, ErrMissingSigner) {
+	if !sentinelIs(err, ErrMissingSigner) {
 		t.Errorf("error %q does not match ErrMissingSigner", err)
 	}
 }

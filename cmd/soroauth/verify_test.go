@@ -50,10 +50,10 @@ func TestVerifySubcommandAcceptsASignedEntry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("verify failed: %v", err)
 	}
-	if !strings.Contains(stdout, "verified") {
+	if !strings.Contains(stdout, "VERIFIED") {
 		t.Errorf("stdout does not report a verified node: %q", stdout)
 	}
-	if !strings.Contains(stdout, "result: verified") {
+	if !strings.Contains(stdout, "credential nodes verified") {
 		t.Errorf("stdout does not carry the verified result line: %q", stdout)
 	}
 }
@@ -104,6 +104,24 @@ func TestVerifySubcommandUnsignedNodeAndAllowUnsigned(t *testing.T) {
 	if err != nil {
 		t.Fatalf("verify refused an unsigned entry with --allow-unsigned: %v", err)
 	}
+}
+
+func TestVerifySubcommandFailOnPolicy(t *testing.T) {
+	v := loadVector(t, "v2_single_testnet")
+
+	t.Run("selected condition controls exit status", func(t *testing.T) {
+		_, _, err := runCLI(t, "verify", "--entry", v.UnsignedEntryXDR, "--network", v.NetworkPassphrase, "--fail-on", "invalid")
+		if err != nil {
+			t.Fatalf("verify failed for an unsigned node outside the selected condition: %v", err)
+		}
+	})
+
+	t.Run("invalid policy is rejected", func(t *testing.T) {
+		_, _, err := runCLI(t, "verify", "--entry", v.UnsignedEntryXDR, "--network", v.NetworkPassphrase, "--fail-on", "typo")
+		if err == nil || ExitCode(err) != ExitUsageError {
+			t.Fatalf("verify error = %v, want usage error for unknown fail-on condition", err)
+		}
+	})
 }
 
 func TestVerifySubcommandJSON(t *testing.T) {

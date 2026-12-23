@@ -16,12 +16,12 @@ import (
 //
 // This is a ceiling set above a measured size, not an aspiration. The 3 MiB it
 // replaced could never have passed, and neither could the 5 MiB the flag
-// defaulted to separately:
+// defaulted to separately, and 7 MiB was outgrown by go1.26.3:
 //
 //	$ ./wasm/build.sh && ls -l wasm/dist/soroauth.wasm
-//	6211959 wasm/dist/soroauth.wasm
+//	7562796 wasm/dist/soroauth.wasm
 //
-// measured 2026-09-26 with go1.25.4 on darwin/arm64. 7 MiB leaves 1128073 bytes
+// measured 2026-12-22 with go1.26.3 on linux/amd64. 8 MiB leaves 825812 bytes
 // of headroom, which is room for the toolchain to grow the binary a little
 // between releases without a red build that says nothing about the change that
 // triggered it.
@@ -30,7 +30,20 @@ import (
 // without a fresh measurement named in the commit body. Go WASM binaries are
 // large mostly because of the runtime, so a real reduction means changing what
 // the core links, not tightening this number.
-const WASMBudget = 7 * 1024 * 1024 // 7 MiB
+const WASMBudget = 8 * 1024 * 1024 // 8 MiB
+
+// WASIBudget is the default maximum size, in bytes, for the wasip1 signing
+// core. It is a separate ceiling from WASMBudget because the WASI runtime is
+// linked in too: the two artifacts are not the same program.
+//
+// Measured 2026-11-20 with go1.27.3 on linux/amd64:
+//
+//	$ GOOS=wasip1 GOARCH=wasm go build -trimpath -buildvcs=false -o wasm/dist/soroauth.wasi.wasm ./cmd/soroauthwasi
+//	8387940 wasm/dist/soroauth.wasi.wasm
+//
+// 10 MiB leaves 2097820 bytes of headroom, so a toolchain that grows the
+// runtime a little does not turn into a red build unrelated to the change.
+const WASIBudget = 10 * 1024 * 1024 // 10 MiB
 
 // WASMBudgetResult is the wasm-budget subcommand's result, and the shape of its
 // --json output.
@@ -58,12 +71,14 @@ type WASMBudgetResult struct {
 const wasmBudgetUsage = `soroauth wasm-budget — measure the wasm core against a size ceiling.
 
 usage:
-  soroauth wasm-budget [--out <path>] [--budget <bytes>] [--prev-size <bytes>] \
-                       [--build-cmd <command>] [--json]
+  soroauth wasm-budget [--target browser|wasi] [--out <path>] [--budget <bytes>] \
+                       [--prev-size <bytes>] [--build-cmd <command>] [--json]
 
 Measures the file at --out and exits non-zero if it is larger than --budget.
-The default budget is 7 MiB (7340032 bytes); a binary exactly at the budget
-passes, and only one strictly larger fails.
+--target selects the defaults: browser measures wasm/dist/soroauth.wasm against
+8 MiB (8388608 bytes), wasi measures wasm/dist/soroauth.wasi.wasm against
+10 MiB (10485760 bytes). --out and --budget override either. A binary exactly at
+the budget passes, and only one strictly larger fails.
 
 With --prev-size, reports the delta against a previous release's size, so a
 build that grows can be seen growing rather than only when it crosses the line.
@@ -92,6 +107,7 @@ exit codes:
 // build is over budget or under it.
 func runWASMBudget(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("wasm-budget", flag.ContinueOnError)
+	registerVerbosityFlags(fs)
 	fs.SetOutput(stderr)
 	fs.Usage = func() {
 		fmt.Fprint(stderr, wasmBudgetUsage)
@@ -100,19 +116,47 @@ func runWASMBudget(args []string, stdout, stderr io.Writer) error {
 	}
 
 	jsonOutput := fs.Bool("json", false, "output the result as JSON")
+	target := fs.String("target", "browser", "which artifact to measure by default: browser or wasi")
 	wasmOut := fs.String("out", "wasm/dist/soroauth.wasm", "path to the wasm artifact to measure")
 	budgetBytes := fs.Int64("budget", WASMBudget, "maximum allowed size in bytes")
 	prevSize := fs.Int64("prev-size", 0, "previous release's size, for a delta")
 	buildCmd := fs.String("build-cmd", "", "command to build the artifact before measuring")
 
 	if err := fs.Parse(args); err != nil {
-		return newErrorf(ExitUsageError, "%w", err)
+		return writeJSONError(stdout, *jsonOutput, newErrorf(ExitUsageError, "%w", err))
 	}
+
+	// The target changes the defaults, not what an explicit flag asked for. A
+	// caller measuring a copy somewhere else passes --out, and keeps it.
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	switch *target {
+	case "browser":
+		if !set["out"] {
+			*wasmOut = "wasm/dist/soroauth.wasm"
+		}
+		if !set["budget"] {
+			*budgetBytes = WASMBudget
+		}
+	case "wasi":
+		if !set["out"] {
+			*wasmOut = "wasm/dist/soroauth.wasi.wasm"
+		}
+		if !set["budget"] {
+			*budgetBytes = WASIBudget
+		}
+	default:
+		return writeJSONError(stdout, *jsonOutput,
+			withField("--target", newErrorf(ExitUsageError, "--target must be browser or wasi, got %q", *target)))
+	}
+
 	if *budgetBytes <= 0 {
-		return newErrorf(ExitUsageError, "--budget must be greater than zero, got %d", *budgetBytes)
+		return writeJSONError(stdout, *jsonOutput,
+			withField("--budget", newErrorf(ExitUsageError, "--budget must be greater than zero, got %d", *budgetBytes)))
 	}
 	if *prevSize < 0 {
-		return newErrorf(ExitUsageError, "--prev-size must not be negative, got %d", *prevSize)
+		return writeJSONError(stdout, *jsonOutput,
+			withField("--prev-size", newErrorf(ExitUsageError, "--prev-size must not be negative, got %d", *prevSize)))
 	}
 
 	if *buildCmd != "" {
@@ -124,13 +168,15 @@ func runWASMBudget(args []string, stdout, stderr io.Writer) error {
 			if len(output) > 0 {
 				fmt.Fprintf(stderr, "%s\n", output)
 			}
-			return fmt.Errorf("wasm budget: building the artifact: %w", err)
+			return writeJSONError(stdout, *jsonOutput,
+				withField("--build-cmd", newErrorf(ExitGeneralError, "wasm budget: building the artifact: %w", err)))
 		}
 	}
 
 	fi, err := os.Stat(*wasmOut)
 	if err != nil {
-		return fmt.Errorf("wasm budget: measuring %s: %w", *wasmOut, err)
+		return writeJSONError(stdout, *jsonOutput,
+			withField("--out", newErrorf(ExitGeneralError, "wasm budget: measuring %s: %w", *wasmOut, err)))
 	}
 
 	result := WASMBudgetResult{
@@ -143,10 +189,17 @@ func runWASMBudget(args []string, stdout, stderr io.Writer) error {
 		result.Delta = fi.Size() - *prevSize
 	}
 
+	if result.Exceeded && *jsonOutput {
+		return writeJSONError(stdout, true, withField("--budget", newErrorf(ExitGeneralError,
+			"wasm budget: %s is %d bytes, over the %d byte budget by %d",
+			*wasmOut, result.Size, result.Budget, result.Size-result.Budget)))
+	}
+
 	if *jsonOutput {
 		encoded, err := json.MarshalIndent(result, "", "  ")
 		if err != nil {
-			return fmt.Errorf("wasm budget: encoding the result: %w", err)
+			return writeJSONError(stdout, true,
+				newErrorf(ExitGeneralError, "wasm budget: encoding the result: %w", err))
 		}
 		fmt.Fprintln(stdout, string(encoded))
 	} else {
@@ -162,7 +215,7 @@ func runWASMBudget(args []string, stdout, stderr io.Writer) error {
 	}
 
 	if result.Exceeded {
-		return fmt.Errorf("wasm budget: %s is %d bytes, over the %d byte budget by %d",
+		return newErrorf(ExitGeneralError, "wasm budget: %s is %d bytes, over the %d byte budget by %d",
 			*wasmOut, result.Size, result.Budget, result.Size-result.Budget)
 	}
 	return nil

@@ -3,7 +3,6 @@ package soroauth
 import (
 	"bytes"
 	"encoding/base64"
-	"errors"
 	"strings"
 	"testing"
 
@@ -61,7 +60,7 @@ func TestDecodeAuthorizationEntryRejectsPathologicalDepth(t *testing.T) {
 	if err == nil {
 		t.Fatalf("decoding a %d-level entry succeeded, returning %+v", MaxDecodeDepth*4, got)
 	}
-	if !errors.Is(err, ErrDecodeLimit) {
+	if !sentinelIs(err, ErrDecodeLimit) {
 		t.Errorf("error %q does not match ErrDecodeLimit", err)
 	}
 	if got.Credentials.Type != 0 || got.RootInvocation.Function.ContractFn != nil {
@@ -79,7 +78,7 @@ func TestDecodeAuthorizationEntryRejectsOversizedInput(t *testing.T) {
 	if err == nil {
 		t.Fatalf("decoding a %d-byte input succeeded, returning %+v", len(oversized), got)
 	}
-	if !errors.Is(err, ErrDecodeLimit) {
+	if !sentinelIs(err, ErrDecodeLimit) {
 		t.Errorf("error %q does not match ErrDecodeLimit", err)
 	}
 }
@@ -167,11 +166,11 @@ func TestInspectRefusesAPathologicalDelegateTree(t *testing.T) {
 	if err == nil {
 		t.Fatalf("Inspecting a %d-level delegate tree succeeded, returning %+v", MaxDecodeDepth*2, got)
 	}
-	if !errors.Is(err, ErrDecodeLimit) {
+	if !sentinelIs(err, ErrDecodeLimit) {
 		t.Errorf("error %q does not match ErrDecodeLimit", err)
 	}
 
-	if err := ValidateDelegateOrder(entry); !errors.Is(err, ErrDecodeLimit) {
+	if err := ValidateDelegateOrder(entry); !sentinelIs(err, ErrDecodeLimit) {
 		t.Errorf("ValidateDelegateOrder error %q does not match ErrDecodeLimit", err)
 	}
 }
@@ -184,7 +183,7 @@ func TestInspectRefusesPathologicalSubInvocations(t *testing.T) {
 		RootInvocation: nestedInvocation(t, MaxDecodeDepth*2),
 	}
 
-	if _, err := Inspect(entry); !errors.Is(err, ErrDecodeLimit) {
+	if _, err := Inspect(entry); !sentinelIs(err, ErrDecodeLimit) {
 		t.Errorf("Inspect error %q does not match ErrDecodeLimit", err)
 	}
 }
@@ -206,7 +205,151 @@ func TestWithDelegatesRefusesAPathologicalTree(t *testing.T) {
 	if err == nil {
 		t.Fatalf("WithDelegates accepted a %d-level tree, returning %+v", MaxDecodeDepth*2, got)
 	}
-	if !errors.Is(err, ErrDecodeLimit) {
+	if !sentinelIs(err, ErrDecodeLimit) {
 		t.Errorf("error %q does not match ErrDecodeLimit", err)
 	}
+}
+
+// FuzzDecodeAuthorizationEntry feeds arbitrary bytes through the bounded
+// decoder. Anything must either decode or fail with a clean error, never a
+// panic, and whatever the decoder consumed must re-encode identically without
+// growing: the XDR decoder reads a prefix of its input and ignores trailing
+// bytes, so a byte-identical round-trip holds only for the consumed prefix.
+// An input past the size bound must refuse with ErrDecodeLimit rather than
+// decoding at all.
+func FuzzDecodeAuthorizationEntry(f *testing.F) {
+	// f is passed to the helper directly, which takes testing.TB. A
+	// &testing.T{} literal would be an uninitialised struct: Helper() and
+	// Fatalf() on one panic rather than reporting, so a seed that failed to
+	// build would take the target down instead of failing it.
+	seed := entryForArm(f, xdr.SorobanCredentialsTypeSorobanCredentialsAddressV2, 42)
+	if raw, err := seed.MarshalBinary(); err == nil {
+		f.Add(raw)
+	}
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		encoded := base64.StdEncoding.EncodeToString(data)
+		entry, err := DecodeAuthorizationEntry(encoded)
+		if err != nil {
+			if len(data) > MaxDecodeInputBytes && !sentinelIs(err, ErrDecodeLimit) {
+				t.Errorf("oversized input (%d bytes) refused without ErrDecodeLimit: %v", len(data), err)
+			}
+			return
+		}
+		roundTrip, err := entry.MarshalBinary()
+		if err != nil {
+			t.Fatalf("DecodeAuthorizationEntry returned an entry that does not re-encode: %v", err)
+		}
+		if len(roundTrip) > len(data) {
+			t.Errorf("re-encoding grew %d input bytes into %d", len(data), len(roundTrip))
+		} else if !bytes.Equal(roundTrip, data[:len(roundTrip)]) {
+			t.Errorf("re-encoding changed the %d consumed bytes of %d input bytes", len(roundTrip), len(data))
+		}
+	})
+}
+
+// TestDecodeTransactionEnvelopeReadsAValidEnvelope proves the bound is above a
+// real Soroban transaction and that the decoder changes nothing: re-encoding
+// the decoded envelope reproduces the input bytes.
+func TestDecodeTransactionEnvelopeReadsAValidEnvelope(t *testing.T) {
+	envelope, err := xdr.MarshalBase64(transactionEnvelope(t,
+		invokeOperation(t, entryForArm(t, xdr.SorobanCredentialsTypeSorobanCredentialsAddressV2, 7))))
+	if err != nil {
+		t.Fatalf("encoding the test envelope: %v", err)
+	}
+	want, err := base64.StdEncoding.DecodeString(envelope)
+	if err != nil {
+		t.Fatalf("decoding the test envelope: %v", err)
+	}
+
+	got, err := DecodeTransactionEnvelope(envelope)
+	if err != nil {
+		t.Fatalf("DecodeTransactionEnvelope returned an unexpected error: %v", err)
+	}
+	roundTrip, err := got.MarshalBinary()
+	if err != nil {
+		t.Fatalf("re-marshalling the decoded envelope: %v", err)
+	}
+	if !bytes.Equal(roundTrip, want) {
+		t.Errorf("re-encoded envelope differs from the input\n want %x\n  got %x", want, roundTrip)
+	}
+}
+
+// TestDecodeTransactionEnvelopeRejectsEmptyInput keeps the empty case an error
+// rather than a silently zero-valued envelope.
+func TestDecodeTransactionEnvelopeRejectsEmptyInput(t *testing.T) {
+	if _, err := DecodeTransactionEnvelope(""); err == nil {
+		t.Fatal("decoding an empty input succeeded")
+	}
+}
+
+// TestDecodeTransactionEnvelopeRejectsOversizedInput proves the length check
+// runs before any base64 or XDR work: the input is not valid base64 at all,
+// yet it is refused as a limit rather than as malformed input.
+func TestDecodeTransactionEnvelopeRejectsOversizedInput(t *testing.T) {
+	oversized := strings.Repeat("A", base64.StdEncoding.EncodedLen(MaxDecodeInputBytes)+4)
+
+	_, err := DecodeTransactionEnvelope(oversized)
+	if err == nil {
+		t.Fatalf("decoding a %d-byte input succeeded", len(oversized))
+	}
+	if !sentinelIs(err, ErrDecodeLimit) {
+		t.Errorf("error %q does not match ErrDecodeLimit", err)
+	}
+}
+
+// TestDecodeTransactionEnvelopeRejectsPathologicalDepth is the envelope half of
+// the depth guard: an envelope whose operation carries a deeply nested
+// invocation tree must be refused rather than fully decoded, even though the
+// SDK's default of 1500 levels would accept it.
+func TestDecodeTransactionEnvelopeRejectsPathologicalDepth(t *testing.T) {
+	deep := xdr.SorobanAuthorizationEntry{
+		Credentials:    xdr.SorobanCredentials{Type: xdr.SorobanCredentialsTypeSorobanCredentialsSourceAccount},
+		RootInvocation: nestedInvocation(t, MaxDecodeDepth*4),
+	}
+	envelope, err := xdr.MarshalBase64(transactionEnvelope(t, invokeOperation(t, deep)))
+	if err != nil {
+		t.Fatalf("encoding the pathological envelope: %v", err)
+	}
+
+	got, err := DecodeTransactionEnvelope(envelope)
+	if err == nil {
+		t.Fatalf("decoding a %d-level envelope succeeded, returning %+v", MaxDecodeDepth*4, got)
+	}
+	if !sentinelIs(err, ErrDecodeLimit) {
+		t.Errorf("error %q does not match ErrDecodeLimit", err)
+	}
+}
+
+// TestDeepestDelegateVectorDecodesWhenSigned proves the claim the deepest
+// delegate vector's name makes: the chain it records is the deepest the library
+// accepts end to end, which includes decoding the entry it signed.
+//
+// An earlier version recorded depth 57. Its unsigned entry decodes, but signing
+// the leaf adds three levels of XDR nesting on the deepest path, and
+// DecodeAuthorizationEntry refused the signed entry with ErrDecodeLimit — the
+// library could not read back its own output. This test decodes the signed
+// entry, so a vector deeper than the decode bound admits fails here.
+func TestDeepestDelegateVectorDecodesWhenSigned(t *testing.T) {
+	const name = "delegates_chain_depth_54"
+	for _, v := range loadVectors(t) {
+		if v.Name != name {
+			continue
+		}
+		for _, tc := range []struct {
+			label   string
+			encoded string
+		}{
+			{"unsigned", v.UnsignedEntryXDR},
+			{"signed", v.SignedEntryXDR},
+		} {
+			t.Run(tc.label, func(t *testing.T) {
+				if _, err := DecodeAuthorizationEntry(tc.encoded); err != nil {
+					t.Fatalf("DecodeAuthorizationEntry refused the %s %s entry: %v", tc.label, name, err)
+				}
+			})
+		}
+		return
+	}
+	t.Fatalf("vector %s not found in testdata/vectors", name)
 }

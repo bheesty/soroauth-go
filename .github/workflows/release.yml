@@ -9,41 +9,106 @@ permissions:
   contents: write
   packages: write
   # Provenance for the npm package is signed through GitHub's OIDC identity, so
-  # the publish job needs to mint an id token.
+  # the publish job needs to mint an id token. The same identity signs the
+  # build provenance attestations and the keyless Sigstore bundles for the
+  # binaries and the container image.
   id-token: write
+  # Attestations are written to this repository's attestation store, which is
+  # what `gh attestation verify` reads back.
+  attestations: write
 
 jobs:
-  golden-drift:
-    name: golden vectors are reproducible
+  release-preflight:
+    name: release preflight
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          check-latest: true
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22'
           cache: npm
           cache-dependency-path: testdata/gen/package-lock.json
+      - name: check release metadata, golden vectors, and every workflow on the tagged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: go run ./scripts/releasepreflight
+
+  golden-drift:
+    name: golden vectors are reproducible
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: testdata/gen/package-lock.json
+      - name: record tool versions
+        run: bash .github/scripts/record-tool-versions.sh node testdata/gen/package-lock.json
       - name: install the pinned reference sdk
         working-directory: testdata/gen
         run: npm ci
       - name: regenerate the vectors
         working-directory: testdata/gen
-        run: node gen.mjs
+        run: |
+          node gen.mjs
+          node gen-passkey.mjs
       - name: fail if the committed vectors changed
         run: |
-          if ! git diff --exit-code testdata/vectors; then
+          if ! git diff --exit-code testdata/vectors testdata/frozen; then
             echo
             echo "The committed golden vectors differ from freshly generated ones."
             echo "Vectors are never edited by hand. Regenerate them with:"
-            echo "  cd testdata/gen && npm ci && node gen.mjs"
+            echo "  cd testdata/gen && npm ci && node gen.mjs && node gen-passkey.mjs"
             echo "and commit the result, or investigate why the reference output moved."
             exit 1
           fi
 
+  # The wasm artifact gets the same treatment as the binaries: rebuilt twice
+  # from the tag, the two builds compared, and the digest published as a
+  # release asset. scripts/reproduce-wasm.sh is also the command reproducible.yml
+  # runs against the published release, so the producer and the verifier use one
+  # implementation rather than two that can drift.
+  wasm-digest:
+    name: reproducible wasm digest
+    needs: [golden-drift, release-preflight]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          check-latest: true
+      - name: record tool versions
+        run: bash .github/scripts/record-tool-versions.sh go .
+      - name: rebuild the wasm twice from the tag and write its digest
+        run: bash scripts/reproduce-wasm.sh "${GITHUB_REF_NAME}" "$PWD/reproduced-wasm"
+      - name: upload the published digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: soroauth-wasm-checksums
+          path: reproduced-wasm/soroauth-wasm-checksums.txt
+          retention-days: 1
+
   build:
     name: build binaries
-    needs: golden-drift
+    needs: [golden-drift, release-preflight]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       matrix:
         goos: [linux, darwin, windows]
@@ -53,37 +118,107 @@ jobs:
             goarch: arm64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
           check-latest: true
+      - name: record tool versions
+        run: bash .github/scripts/record-tool-versions.sh go .
       - name: build
+        id: build
         env:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
+          # The values --version reports. The tag is the version by definition
+          # here: this workflow only runs on a `v*` tag push, so GITHUB_REF_NAME
+          # is that tag and GITHUB_SHA is the commit it points at.
+          VERSION: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
         run: |
           binary_name=soroauth
           if [ "${{ matrix.goos }}" = "windows" ]; then
             binary_name=soroauth.exe
           fi
-          go build -ldflags="-s -w" -o "${binary_name}" ./cmd/soroauth
+          # Derive both timestamps from the tagged commit so a clean rebuild
+          # with scripts/reproduce.sh produces the same bytes. Never use the
+          # wall clock here: it changes every run and breaks reproduction.
+          build_date="$(git show -s --format=%cI "$COMMIT")"
+          SOURCE_DATE_EPOCH="$(git show -s --format=%ct "$COMMIT")"
+          export SOURCE_DATE_EPOCH
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false \
+            -ldflags="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.date=${build_date}" \
+            -o "${binary_name}" ./cmd/soroauth
+          echo "binary=${binary_name}" >> "$GITHUB_OUTPUT"
+      # The SBOM is scanned from the built binary, not from the source tree, so
+      # it lists what this exact artifact contains. It is written next to the
+      # binary and travels in the same artifact: a released binary, its SBOM
+      # and its Sigstore bundle are one unit.
+      - name: generate an SPDX-JSON SBOM for the binary
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          file: ${{ steps.build.outputs.binary }}
+          format: spdx-json
+          output-file: ${{ steps.build.outputs.binary }}.spdx.json
+          # The release job publishes the SBOM (as a release asset, and inside
+          # the attestation below); the action's own artifact upload would
+          # duplicate it and its release-asset upload would race the release.
+          upload-artifact: false
+          upload-release-assets: false
+      # Non-forgeable build provenance: the attestation is signed with a
+      # certificate issued over this workflow's OIDC identity, and
+      # `gh attestation verify` checks it against this repository. It states
+      # which workflow, commit and runner produced these exact bytes. See
+      # "Verifying a release" in README.md for what that does and does not
+      # prove.
+      - name: attest the binary's build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ steps.build.outputs.binary }}
+      # The SBOM is attested as a second, separate statement about the same
+      # subject, with the SPDX predicate type. GitHub's actions/attest-sbom is
+      # deprecated (it prints a warning telling callers to use actions/attest),
+      # so this uses actions/attest directly with its sbom-path input, which
+      # creates the same SBOM attestation.
+      - name: attest the SBOM for the binary
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ steps.build.outputs.binary }}
+          sbom-path: ${{ steps.build.outputs.binary }}.spdx.json
+      # Keyless signing: the certificate behind this signature is issued
+      # against the workflow's OIDC identity, so no long-lived key exists in CI
+      # or in this repository. The bundle carries everything a verifier needs
+      # (signature, certificate, chain, transparency-log entry) in one file.
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: keyless-sign the binary
+        run: |
+          set -euo pipefail
+          cosign sign-blob --yes \
+            --bundle "${{ steps.build.outputs.binary }}.sigstore.json" \
+            "${{ steps.build.outputs.binary }}"
       - name: upload artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: soroauth-${{ matrix.goos }}-${{ matrix.goarch }}
           path: |
-            soroauth
-            soroauth.exe
+            ${{ steps.build.outputs.binary }}
+            ${{ steps.build.outputs.binary }}.spdx.json
+            ${{ steps.build.outputs.binary }}.sigstore.json
           retention-days: 1
 
   image:
     name: build and publish container image
-    needs: golden-drift
+    needs: [golden-drift, release-preflight]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      # The digest of what was actually pushed, e.g. sha256:abc…. The release
+      # job publishes it as an asset so verification can address the exact
+      # image instead of a tag, which can be moved.
+      digest: ${{ steps.push.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: log in to ghcr.io
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -91,19 +226,238 @@ jobs:
       - name: derive image tags
         id: tags
         run: |
-          # ${GITHUB_REF_NAME} is the pushed tag, e.g. v0.1.0. The image gets
+          # ${GITHUB_REF_NAME} is the pushed tag, e.g. vX.Y.Z. The image gets
           # that exact tag plus `latest`, so a pull without a tag always gets
           # the newest release rather than needing the version pinned twice.
           echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: build and push
+        id: push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
+          platforms: linux/amd64,linux/arm64
           push: true
           tags: |
             ghcr.io/soroauth/soroauth-go:${{ steps.tags.outputs.version }}
             ghcr.io/soroauth/soroauth-go:latest
+      # Everything below addresses the pushed digest, never a tag: a tag is
+      # movable, the digest is not. When the image becomes multi-arch the only
+      # thing that changes is what this digest names (a manifest list rather
+      # than a single manifest) — the attestation and the signature still
+      # attach to `steps.push.outputs.digest`, so the binaries and the image
+      # stay covered by one scheme.
+      - name: attest the image's build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/soroauth/soroauth-go
+          subject-digest: ${{ steps.push.outputs.digest }}
+          # Stored in the registry next to the image as well as in the
+          # repository's attestation store, so a consumer who only has the
+          # registry can run `gh attestation verify oci://…`.
+          push-to-registry: true
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: keyless-sign the image digest
+        run: |
+          set -euo pipefail
+          cosign sign --yes "ghcr.io/soroauth/soroauth-go@${{ steps.push.outputs.digest }}"
+
+  image-smoke:
+    name: published image runs (${{ matrix.platform }})
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux/amd64, linux/arm64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+      - name: log in to ghcr.io
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: pull the published image
+        run: docker pull --platform "${{ matrix.platform }}" "ghcr.io/${GITHUB_REPOSITORY}:${GITHUB_REF_NAME}"
+      - name: run the documented offline commands
+        run: |
+          scripts/smoke-image.sh \
+            --image "ghcr.io/${GITHUB_REPOSITORY}:${GITHUB_REF_NAME}" \
+            --platform "${{ matrix.platform }}"
+
+  sbom:
+    name: generate and sign SBOMs
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: download all binary artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+
+      # Install syft from the official release. The version is pinned and the
+      # checksum is verified before execution so a compromised CDN cannot inject
+      # a modified binary into the SBOM generation step.
+      - name: install syft
+        run: |
+          version="1.18.1"
+          url="https://github.com/anchore/syft/releases/download/v${version}/syft_${version}_linux_amd64.tar.gz"
+          checksum="066c251652221e4d44fcc4d115ce3df33a91769da38c830a8533199db2f65aab"
+          curl -fsSLo /tmp/syft.tar.gz "${url}"
+          echo "${checksum}  /tmp/syft.tar.gz" | sha256sum --check || {
+            echo "syft checksum mismatch" >&2
+            exit 1
+          }
+          tar -xzf /tmp/syft.tar.gz -C /usr/local/bin syft
+          syft version
+
+      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      # Generate a CycloneDX JSON SBOM for every release binary and sign each
+      # one with cosign keyless signing. The bundle file (.sbom.json.bundle)
+      # contains the certificate and the Rekor log entry, which is what
+      # `cosign verify-blob --bundle` checks during verification.
+      - name: generate and sign SBOMs
+        env:
+          COSIGN_EXPERIMENTAL: "1"
+        run: |
+          set -euo pipefail
+          mkdir -p sbom-output
+
+          for artifact_dir in artifacts/soroauth-*/; do
+            platform="${artifact_dir#artifacts/}"
+            platform="${platform%/}"
+
+            binary=""
+            for candidate in "${artifact_dir}soroauth" "${artifact_dir}soroauth.exe"; do
+              if [ -f "${candidate}" ]; then
+                binary="${candidate}"
+                break
+              fi
+            done
+            if [ -z "${binary}" ]; then
+              echo "no binary found in ${artifact_dir}" >&2
+              exit 1
+            fi
+
+            sbom_file="sbom-output/${platform}.sbom.json"
+
+            echo "generating SBOM for ${platform} from ${binary}"
+            syft "${binary}" \
+              --output cyclonedx-json="${sbom_file}" \
+              --source-name "soroauth" \
+              --source-version "${GITHUB_REF_NAME}"
+
+            echo "signing SBOM for ${platform}"
+            cosign sign-blob --yes \
+              --bundle "${sbom_file}.bundle" \
+              "${sbom_file}"
+
+            echo "generated: ${sbom_file} and ${sbom_file}.bundle"
+          done
+
+          ls -lh sbom-output/
+
+      - name: upload SBOM artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom
+          path: sbom-output/
+          retention-days: 1
+
+  # Regenerates the Homebrew formula and the Nix flake release version from the
+  # just-built release binaries, so a human never has to remember to bump either
+  # by hand. Runs on every v* tag, before the release is created, so the
+  # formula's checksums always match the published binaries and the flake
+  # reports the newest version on main.
+  packaging:
+    name: regenerate formula and flake
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          check-latest: true
+      - name: download build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+      # Build the same release tarballs the release job ships, one per
+      # platform, and their checksums. The checksum filename is distinct from
+      # checksums.txt: that asset belongs to scripts/reproduce.sh and hashes
+      # the bare binaries (soroauth_<os>_<arch>), not these tarballs.
+      - name: build release tarballs and checksums
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for target in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64; do
+            mkdir -p "dist/pack-${target}"
+            cp "artifacts/soroauth-${target}/soroauth" "dist/pack-${target}/soroauth"
+            tar -czf "dist/soroauth-${target}.tar.gz" -C "dist/pack-${target}" soroauth
+            rm -rf "dist/pack-${target}"
+          done
+          if command -v sha256sum >/dev/null 2>&1; then
+            ( cd dist && sha256sum soroauth-*.tar.gz | sort -k2 > soroauth-packaging-checksums.txt )
+          else
+            ( cd dist && shasum -a 256 soroauth-*.tar.gz | sort -k2 > soroauth-packaging-checksums.txt )
+          fi
+          cat dist/soroauth-packaging-checksums.txt
+      # Render the formula against the real release binaries and the real
+      # release download URLs, so the checksums and base URL match what a
+      # `brew install` will fetch.
+      - name: render the formula against the release binaries
+        run: |
+          set -euo pipefail
+          scripts/gen-formula.sh \
+            --version "${GITHUB_REF_NAME}" \
+            --checksums dist/soroauth-packaging-checksums.txt \
+            --base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}" \
+            --out dist/soroauth.rb
+      # Publish the tarballs, their checksums and the rendered formula as one
+      # artifact. The release job attaches every file here to the GitHub
+      # release; previously this uploaded only the formula, so neither a brew
+      # install nor the packaging verification could fetch a tarball.
+      - name: upload the formula and release tarballs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: soroauth-packaging
+          path: dist/
+          retention-days: 30
+      # The flake reads its default version from this file when not fetched at
+      # a tag, so a main install reports the newest release rather than a stale
+      # value. Rewrite it from the tag.
+      - name: update the flake release version
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          printf '"%s"\n' "$version" > packaging/nix/release-version.nix
+      # Commit the flake version bump to main. The formula itself is uploaded
+      # as an artifact (the Homebrew tap lives in its own repository) and is
+      # attached to the release by the release job below.
+      - name: commit flake version to main
+        run: |
+          set -euo pipefail
+          git checkout main
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add packaging/nix/release-version.nix
+          if ! git diff --cached --quiet; then
+            git commit -m "packaging: bump release-version to ${GITHUB_REF_NAME}"
+            git push origin main
+          fi
 
   # Every parity suite must pass before the npm package is published. A package
   # whose bytes nobody cross-checked is exactly the artifact issue #54 says must
@@ -111,23 +465,27 @@ jobs:
   # that they ran on the branch: a tag can point at any commit.
   wasm-parity:
     name: parity suites before publish
-    needs: golden-drift
+    needs: [golden-drift, release-preflight]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
           check-latest: true
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22'
           cache: npm
           cache-dependency-path: wasm/ts/package-lock.json
+      - name: record tool versions
+        run: bash .github/scripts/record-tool-versions.sh go . node wasm/ts/package-lock.json
       - name: python sdk parity
         run: |
           python3 -m venv .venv-parity
           . .venv-parity/bin/activate
+          bash .github/scripts/record-tool-versions.sh python testdata/parity-python/requirements.txt
           pip install -r testdata/parity-python/requirements.txt
           python3 testdata/parity-python/parity.py
           python3 testdata/parity-python/test_parity.py
@@ -135,6 +493,8 @@ jobs:
         run: ./wasm/build.sh
       - name: wasm byte parity against the golden vectors
         run: node wasm/parity.mjs
+      - name: wasi byte parity against the golden vectors
+        run: node wasm/wasi-parity.mjs
       - name: typescript wrapper tests
         working-directory: wasm/ts
         run: |
@@ -144,24 +504,27 @@ jobs:
 
   npm:
     name: publish @soroauth/wasm
-    needs: wasm-parity
+    needs: [release-preflight, wasm-parity]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: npm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           # Full history and tags so the tagged commit can be identified.
           fetch-depth: 0
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
           check-latest: true
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22'
           registry-url: 'https://registry.npmjs.org'
           cache: npm
           cache-dependency-path: wasm/ts/package-lock.json
+      - name: record tool versions
+        run: bash .github/scripts/record-tool-versions.sh go . node wasm/ts/package-lock.json
       # The version is derived from the tag, and the tag must be the commit
       # being published. Publishing from a branch, or from a commit the tag does
       # not point at, would ship bytes that do not match the release.
@@ -197,18 +560,187 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: npm publish --provenance --access public
 
-  release:
-    name: create release
-    needs: build
+  # Builds the four platform pairs for @soroauth/node on the tagged commit by
+  # calling ci-node.yml rather than downloading an earlier main run's
+  # artifacts: the bits in the package must come from the commit the tag names,
+  # and an artifact from a previous push can be expired or simply unrelated.
+  node-prebuilds:
+    name: node prebuilds for the tagged commit
+    uses: ./.github/workflows/ci-node.yml
+
+  # The native Node binding, published the same way the wasm package is: only
+  # from a tag, only from the commit that tag points at, and with a signed
+  # provenance statement. The four prebuilds travel inside the tarball, so a
+  # consumer's `npm install` never needs a Go toolchain.
+  npm-node:
+    name: publish @soroauth/node
+    needs: [release-preflight, node-prebuilds]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: npm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+          cache: npm
+          cache-dependency-path: bindings/node/package-lock.json
+      - name: refuse to publish anything but the tagged commit
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+            echo "refusing to publish: GITHUB_REF_TYPE=${GITHUB_REF_TYPE}, expected 'tag'" >&2
+            exit 1
+          fi
+          head_sha="$(git rev-parse HEAD)"
+          tag_sha="$(git rev-parse "${GITHUB_REF_NAME}^{commit}")"
+          if [ "$head_sha" != "$tag_sha" ]; then
+            echo "refusing to publish: HEAD ${head_sha} is not ${GITHUB_REF_NAME} (${tag_sha})" >&2
+            exit 1
+          fi
+      - name: derive the package version from the tag
+        working-directory: bindings/node
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          npm version "$version" --no-git-tag-version --allow-same-version
+          echo "publishing @soroauth/node@${version}"
+      - name: download the prebuilt pairs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: node-prebuild-*
+          path: bindings/node/prebuilds
+          merge-multiple: true
+      # A partial set is an error, not a smaller package: a tarball missing one
+      # platform installs fine there and then throws on the first call, which is
+      # the failure this whole change exists to remove. The format check reads
+      # the binary headers, so a mislabelled artifact cannot slip through.
+      - name: verify the four-platform prebuild layout
+        run: node bindings/node/scripts/verify-prebuilds.mjs bindings/node/prebuilds
+      - name: check the tarball before publishing
+        working-directory: bindings/node
+        run: |
+          set -euo pipefail
+          # Stage the license the way prepack does, then pack with
+          # --ignore-scripts: npm 10 prints lifecycle output before the JSON,
+          # which would make the report unparseable here.
+          node scripts/stage-license.mjs
+          npm pack --json --ignore-scripts > /tmp/pack.json
+          node scripts/verify-prebuilds.mjs prebuilds --tarball /tmp/pack.json
+      # --provenance attaches a signed statement tying the tarball to this
+      # repository, commit and workflow run. npm rejects it unless the package
+      # is public and its repository field matches, which is why publishConfig
+      # and package.json's repository entry are load-bearing.
+      - name: publish with provenance
+        working-directory: bindings/node
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --provenance --access public
+
+  docs-site:
+    name: build and publish documentation site
+    needs: golden-drift
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          check-latest: true
+      - name: record tool versions
+        run: bash .github/scripts/record-tool-versions.sh go .
+      - name: build and verify documentation site
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          go run ./scripts/docsite --out _site --version "${VERSION}"
+      - name: publish site to gh-pages
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
+            git fetch origin gh-pages:gh-pages
+            git worktree add "$work" gh-pages
+          else
+            git worktree add --detach "$work"
+            git -C "$work" checkout --orphan gh-pages
+            git -C "$work" rm -rf . >/dev/null 2>&1 || true
+          fi
+          rm -rf "${work}/${VERSION}"
+          mkdir -p "${work}/${VERSION}"
+          cp -R _site/. "${work}/${VERSION}/"
+          cp -R _site/. "${work}/"
+          git -C "$work" config user.name "github-actions[bot]"
+          git -C "$work" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$work" add -A
+          if ! git -C "$work" diff --cached --quiet; then
+            git -C "$work" commit -m "docs: publish site for ${VERSION}"
+            git -C "$work" push origin gh-pages
+          fi
+
+  release:
+    name: create release
+    # Waits for the image too, so `needs.image.outputs.digest` exists: a release
+    # is only created once every artifact it names — binaries, SBOMs, Sigstore
+    # bundles, the image digest and the wasm digest — has been produced,
+    # attested and signed.
+    needs: [build, sbom, image, image-smoke, packaging, wasm-digest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          check-latest: true
+      - name: record tool versions
+        run: bash .github/scripts/record-tool-versions.sh go .
+      # The man page is generated by the CLI itself, from the same command/flag
+      # table the completion scripts come from, so the page attached to the
+      # release cannot describe a flag this tag does not accept. Built for the
+      # runner (linux/amd64) because the page is identical on every platform.
+      - name: build the man page
+        env:
+          VERSION: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          build_date="$(git show -s --format=%cI "$COMMIT")"
+          SOURCE_DATE_EPOCH="$(git show -s --format=%ct "$COMMIT")"
+          export SOURCE_DATE_EPOCH
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false \
+            -ldflags="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.date=${build_date}" \
+            -o /tmp/soroauth-man ./cmd/soroauth
+          /tmp/soroauth-man man --out soroauth.1
       - name: download all artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
+      - name: download the published packaging files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: soroauth-packaging
+          path: dist
+      # The wasm digest is published beside the binaries so a consumer of the
+      # npm package can check the bytes they downloaded against the same file
+      # the release names. reproducible.yml downloads this exact asset and
+      # compares a fresh rebuild against it.
+      - name: download the wasm digest
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: soroauth-wasm-checksums
+          path: dist
       - name: prepare release notes
         id: notes
         run: |
@@ -227,20 +759,95 @@ jobs:
           echo "notes<<EOF" >> $GITHUB_OUTPUT
           cat release_notes.md >> $GITHUB_OUTPUT
           echo "EOF" >> $GITHUB_OUTPUT
+      - name: stage the release assets
+        run: |
+          set -euo pipefail
+          # One distinct name per platform: each asset carries its own SBOM and
+          # Sigstore bundle next to it, which only works if no two assets share
+          # a basename. The binaries used to all be called `soroauth`, so at
+          # most one of them could ever be attached; verification pairs
+          # soroauth-<os>-<arch>[.exe] with its .spdx.json and .sigstore.json.
+          mkdir -p dist
+          for target in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64; do
+            cp "artifacts/soroauth-${target}/soroauth" "dist/soroauth-${target}"
+            cp "artifacts/soroauth-${target}/soroauth.spdx.json" "dist/soroauth-${target}.spdx.json"
+            cp "artifacts/soroauth-${target}/soroauth.sigstore.json" "dist/soroauth-${target}.sigstore.json"
+          done
+          cp artifacts/soroauth-windows-amd64/soroauth.exe dist/soroauth-windows-amd64.exe
+          cp artifacts/soroauth-windows-amd64/soroauth.exe.spdx.json dist/soroauth-windows-amd64.exe.spdx.json
+          cp artifacts/soroauth-windows-amd64/soroauth.exe.sigstore.json dist/soroauth-windows-amd64.exe.sigstore.json
+          cp soroauth.1 dist/
+          # The same names and checksum format scripts/reproduce.sh emits, so
+          # reproducible.yml can diff a clean rebuild against this asset.
+          if command -v sha256sum >/dev/null 2>&1; then
+            ( cd dist && sha256sum soroauth-linux-amd64 soroauth-linux-arm64 soroauth-darwin-amd64 soroauth-darwin-arm64 soroauth-windows-amd64.exe | sort -k2 > checksums.txt )
+          else
+            ( cd dist && shasum -a 256 soroauth-linux-amd64 soroauth-linux-arm64 soroauth-darwin-amd64 soroauth-darwin-arm64 soroauth-windows-amd64.exe | sort -k2 > checksums.txt )
+          fi
+          # parity-report.json only exists when an e2e run produced one; it has
+          # always been optional here and stays optional.
+          if [ -f parity-report.json ]; then cp parity-report.json dist/; fi
+          # The exact image the image job attested and signed, so a verifier
+          # never has to trust a tag.
+          printf '%s\n' "${{ needs.image.outputs.digest }}" > dist/soroauth-image-digest.txt
+          # CycloneDX SBOMs and their Sigstore bundles from the sbom job.
+          if [ -d artifacts/sbom ]; then
+            cp artifacts/sbom/*.sbom.json artifacts/sbom/*.sbom.json.bundle dist/ 2>/dev/null || true
+          fi
+          ls -l dist
       - name: create release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
-          files: |
-            artifacts/soroauth-linux-amd64/soroauth
-            artifacts/soroauth-linux-arm64/soroauth
-            artifacts/soroauth-darwin-amd64/soroauth
-            artifacts/soroauth-darwin-arm64/soroauth
-            artifacts/soroauth-windows-amd64/soroauth.exe
-            parity-report.json
+          files: dist/*
           body_path: release_notes.md
           draft: false
           prerelease: false
           generate_release_notes: false
+
+  # The release is not done until what a consumer downloads verifies. This job
+  # downloads the release exactly the way the README's "Verifying a release"
+  # section tells a consumer to, runs scripts/verify-release.sh over it, and
+  # proves the gate bites: the script tampers with one verified binary and
+  # requires BOTH verification paths (cosign and gh attestation verify) to
+  # reject it. A failure here means the release is published but not provable.
+  verify-release:
+    name: verify the published release
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      # Read back the attestations written by the build and image jobs.
+      attestations: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      # cosign verifies the image through ghcr.io. The image is public, but
+      # logging in means verification behaves the same here as it does for a
+      # consumer who has pulled the image.
+      - name: log in to ghcr.io
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: download the published release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          gh release download "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --dir release-assets
+          ls -l release-assets
+      - name: verify signatures, attestations and SBOMs, and reject a tampered binary
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          scripts/verify-release.sh \
+            --repo "${GITHUB_REPOSITORY}" \
+            --dir release-assets \
+            --tamper-demo
 
   # `go install` can fail for reasons the repo's own tests never see — a
   # module path typo, a tag the proxy refuses to index, a go.mod the
@@ -257,10 +864,12 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
           check-latest: true
+      - name: record tool versions
+        run: bash .github/scripts/record-tool-versions.sh go .
       # The proxy indexes a new tag lazily: the tag push that started this
       # workflow does not mean proxy.golang.org serves it yet. Poll its
       # .info endpoint rather than failing the release on a race.

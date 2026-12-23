@@ -16,13 +16,46 @@ type CredentialArm string
 // The four SorobanCredentials arms defined by the protocol: SOURCE_ACCOUNT,
 // ADDRESS (legacy), ADDRESS_V2, and ADDRESS_WITH_DELEGATES. These are the
 // same four values CredentialTypeName reports and Inspect's credential_type
-// field carries.
+// field carries; they are declared from inspect.go's CredentialType constants
+// so the two vocabularies cannot drift apart.
 const (
-	ArmSourceAccount        CredentialArm = "source_account"
-	ArmAddress              CredentialArm = "address"
-	ArmAddressV2            CredentialArm = "address_v2"
-	ArmAddressWithDelegates CredentialArm = "address_with_delegates"
+	// ArmSourceAccount represents the source account credentials arm.
+	// Preimage variant: none (the transaction envelope covers it, CAP-46-11).
+	// Address is in signed bytes: n/a.
+	ArmSourceAccount CredentialArm = CredentialTypeSourceAccount
+
+	// ArmAddress represents the legacy V1 address credentials arm.
+	// Preimage variant: ENVELOPE_TYPE_SOROBAN_AUTHORIZATION (9, CAP-46-11).
+	// Address is in signed bytes: no.
+	ArmAddress CredentialArm = CredentialTypeAddress
+
+	// ArmAddressV2 represents the V2 address credentials arm.
+	// Preimage variant: ENVELOPE_TYPE_SOROBAN_AUTHORIZATION_WITH_ADDRESS (10, CAP-71-01).
+	// Address is in signed bytes: yes.
+	ArmAddressV2 CredentialArm = CredentialTypeAddressV2
+
+	// ArmAddressWithDelegates represents the delegated signer address credentials arm.
+	// Preimage variant: ENVELOPE_TYPE_SOROBAN_AUTHORIZATION_WITH_ADDRESS (10, CAP-71-01), bound to the top-level address.
+	// Address is in signed bytes: yes.
+	ArmAddressWithDelegates CredentialArm = CredentialTypeAddressWithDelegates
 )
+
+// String returns the arm's stable identifier: the same value Inspect reports
+// in EntryInfo.CredentialType for an entry of this arm (source_account,
+// address, address_v2 or address_with_delegates).
+//
+// The identifiers are stable. Logs, reports and callers match on them, so they
+// change only with a major version.
+//
+// A value that is not one of the four arms renders as unknown("<value>")
+// rather than as itself or as an empty string, so a mistyped or zero arm is
+// visible wherever it is printed and never reads as a real arm.
+func (a CredentialArm) String() string {
+	if behavior, ok := armBehaviors[a]; ok {
+		return behavior.CredentialTypeName()
+	}
+	return fmt.Sprintf("unknown(%q)", string(a))
+}
 
 // ArmBehavior defines the operations that vary by credential arm.
 // All methods are pure functions of the entry and parameters.
@@ -228,12 +261,14 @@ func (a *legacyAddressArm) GetSignature(creds xdr.SorobanCredentials) xdr.ScVal 
 	return creds.Address.Signature
 }
 
+// invariant-allow: no-mutation internal arm setter mutates only a deep-copied entry's credentials
 func (a *legacyAddressArm) SetSignature(creds *xdr.SorobanCredentials, sig xdr.ScVal) {
 	if creds.Address != nil {
 		creds.Address.Signature = sig
 	}
 }
 
+// invariant-allow: no-mutation internal arm setter mutates only a deep-copied entry's credentials
 func (a *legacyAddressArm) SetExpiration(creds *xdr.SorobanCredentials, exp uint32) {
 	if creds.Address != nil {
 		creds.Address.SignatureExpirationLedger = xdr.Uint32(exp)
@@ -331,12 +366,14 @@ func (a *addressV2Arm) GetSignature(creds xdr.SorobanCredentials) xdr.ScVal {
 	return creds.AddressV2.Signature
 }
 
+// invariant-allow: no-mutation internal arm setter mutates only a deep-copied entry's credentials
 func (a *addressV2Arm) SetSignature(creds *xdr.SorobanCredentials, sig xdr.ScVal) {
 	if creds.AddressV2 != nil {
 		creds.AddressV2.Signature = sig
 	}
 }
 
+// invariant-allow: no-mutation internal arm setter mutates only a deep-copied entry's credentials
 func (a *addressV2Arm) SetExpiration(creds *xdr.SorobanCredentials, exp uint32) {
 	if creds.AddressV2 != nil {
 		creds.AddressV2.SignatureExpirationLedger = xdr.Uint32(exp)
@@ -424,12 +461,14 @@ func (a *delegatesArm) GetSignature(creds xdr.SorobanCredentials) xdr.ScVal {
 	return creds.AddressWithDelegates.AddressCredentials.Signature
 }
 
+// invariant-allow: no-mutation internal arm setter mutates only a deep-copied entry's credentials
 func (a *delegatesArm) SetSignature(creds *xdr.SorobanCredentials, sig xdr.ScVal) {
 	if creds.AddressWithDelegates != nil {
 		creds.AddressWithDelegates.AddressCredentials.Signature = sig
 	}
 }
 
+// invariant-allow: no-mutation internal arm setter mutates only a deep-copied entry's credentials
 func (a *delegatesArm) SetExpiration(creds *xdr.SorobanCredentials, exp uint32) {
 	if creds.AddressWithDelegates != nil {
 		creds.AddressWithDelegates.AddressCredentials.SignatureExpirationLedger = xdr.Uint32(exp)
@@ -447,6 +486,7 @@ func (a *delegatesArm) GetDelegates(creds xdr.SorobanCredentials) []xdr.SorobanD
 	return creds.AddressWithDelegates.Delegates
 }
 
+// invariant-allow: no-mutation internal arm setter mutates only a deep-copied entry's credentials
 func (a *delegatesArm) SetDelegates(creds *xdr.SorobanCredentials, delegates []xdr.SorobanDelegateSignature) {
 	if creds.AddressWithDelegates != nil {
 		creds.AddressWithDelegates.Delegates = delegates

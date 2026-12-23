@@ -18,6 +18,7 @@
     },
     "./soroauth.wasm": "./dist/soroauth.wasm",
     "./wasm_exec.js": "./dist/wasm_exec.js",
+    "./SHA256SUMS": "./dist/SHA256SUMS",
     "./package.json": "./package.json"
   },
   "files": [
@@ -33,11 +34,12 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "check:types": "go run ../../cmd/wasmtypesgen --check",
     "test": "npm run build && node --test test/*.test.mjs",
     "prepack": "node scripts/stage-wasm.mjs"
   },
   "devDependencies": {
-    "jsdom": "^26.1.0",
+    "jsdom": "^31.0.1",
     "typescript": "^5.7.2"
   }
 }

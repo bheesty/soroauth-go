@@ -13,11 +13,11 @@ and the `int64` edges, three network passphrases — and records the
 `HashIdPreimage` and payload soroauth derives from each one. Every recorded
 payload is then recomputed by two independent implementations:
 
-| Implementation | Reference | Pinned by |
-|---|---|---|
-| Go (the recorder) | this library | `go.mod` |
-| JS | `@stellar/stellar-sdk` | `package.json`, `package-lock.json` |
-| Python | `stellar-sdk` (PyPI) | `../parity-python/requirements.txt` |
+| Implementation    | Reference              | Pinned by                           |
+| ----------------- | ---------------------- | ----------------------------------- |
+| Go (the recorder) | this library           | `go.mod`                            |
+| JS                | `@stellar/stellar-sdk` | `package.json`, `package-lock.json` |
+| Python            | `stellar-sdk` (PyPI)   | `../parity-python/requirements.txt` |
 
 All three have to agree. **A divergence is a release blocker, not a test
 flake.** It means one of the implementations is wrong, and any of them being
@@ -38,10 +38,10 @@ python3 ../parity-python/parity.py --vectors corpus     # Python recomputes it
 ```
 
 The Python side is the existing parity harness
-(`testdata/parity-python/parity.py`) pointed at this corpus with `--vectors`,
-so there is only one Python recomputation in the repository rather than two
-that could drift apart. It needs the pinned SDK; `make differential` installs
-it into `.venv-parity`.
+(`testdata/parity-python/parity.py`) pointed at this corpus with `--vectors`, so
+there is only one Python recomputation in the repository rather than two that
+could drift apart. It needs the pinned SDK; `make differential` installs it into
+`.venv-parity`.
 
 ## What the corpus contains
 
@@ -66,6 +66,30 @@ The generator is deterministic: a splitmix64 sequence seeded by `--seed`
 `math/rand`, whose output sequence is not covered by the Go compatibility
 promise. `TestPRNGSequenceIsPinned` pins that sequence, so the committed corpus
 cannot change without the change being visible.
+
+### Three-way oracle with Rust and Python
+
+`cmd/threeway` replays one committed corpus — the golden vectors in
+`../vectors/` — through Go, Rust (`testdata/parity-rust`) and Python
+(`testdata/parity-python`) in a single run and fails on any disagreement. The
+goal is the same as the differential harness above, but the third implementation
+is the Rust `stellar-xdr` crate and the corpus is the committed vectors rather
+than a freshly generated sweep. The same command accepts `--corpus` pointing at
+`corpus/` (Rust and Python both read the differential case schema), so a
+divergence found here can be frozen there and checked by every harness.
+
+The Go side is computed by the command; Rust and Python are invoked through
+their existing `--json` output, so there is one implementation per language and
+no oracle copy to drift. Every case's preimage and payload must agree across all
+three implementations and with the recorded values. A failure prints the case
+name, its input entry and parameters, the recorded values, and each
+implementation's differing output. `--inject-defect go|rust|python` corrupts one
+implementation's output on purpose; the run must then fail, which is the
+negative control the CI job requires.
+
+`make threeway` runs it locally. The CI job is scheduled with the rest of
+`ci-parity.yml` (push to main, weekly, release and on demand), not on pull
+requests.
 
 ## When a divergence is found
 

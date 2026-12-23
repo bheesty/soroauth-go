@@ -126,8 +126,12 @@ var (
 	// none silently would go on to submit a transaction it never authorized.
 	ErrNoInvokeOperation = errors.New("envelope carries no invokeHostFunction operation")
 
-	// ErrUnsupportedEnvelope is returned for a transaction envelope whose type
-	// this library does not know how to read.
+	// ErrUnsupportedFunctionType is returned when an invocation's function type
+	// is not handled by this library. Every reader of the invocation tree must
+	// either handle the type or return this sentinel; none reports a generic
+	// description. This prevents callers from silently receiving a vague answer
+	// about what an entry authorizes.
+	ErrUnsupportedFunctionType = errors.New("unsupported invocation function type")
 	//
 	// The three defined arms are ENVELOPE_TYPE_TX_V0 (0), ENVELOPE_TYPE_TX (2)
 	// and ENVELOPE_TYPE_TX_FEE_BUMP (5). A value outside that set means the
@@ -173,6 +177,17 @@ var (
 	// tracker's own store has seen; it has no visibility into a nonce
 	// consumed elsewhere.
 	ErrNonceAlreadyReserved = errors.New("nonce already reserved for this address")
+
+	// ErrNonceDuplicate is returned by CheckBatchNonces and by AuthorizeAll when
+	// two address entries for the same address carry the same nonce.
+	//
+	// The host consumes a nonce per address so an entry cannot be replayed:
+	// verify_and_consume_nonce (rs-soroban-env soroban-env-host/src/auth.rs)
+	// rejects a repeat at apply time, after fees are paid, so a collision in a
+	// batch assembled from several sources is caught here — before any signer
+	// runs — rather than discovered on-chain. The wrapped error names the
+	// address, both entry indices and the nonce that collided.
+	ErrNonceDuplicate = errors.New("nonce used more than once for the same address in this batch")
 
 	// ErrWebAuthnMalformedJSON is returned by ParseWebAuthnAssertion when the
 	// assertion is not valid JSON, or when its clientDataJSON is not valid
@@ -289,6 +304,109 @@ var (
 	// ErrLedgerDenied is returned when the user rejects the review on the device
 	// (status word 0x6985).
 	ErrLedgerDenied = errors.New("the request was rejected on the ledger device")
+
+	// ErrAttestationMalformed is returned by VerifyAttestation when the
+	// attestation object, authenticator data, client data or a certificate in
+	// the statement cannot be parsed. It is distinct from ErrAttestationInvalid
+	// so a caller can tell a broken client from a forged registration.
+	ErrAttestationMalformed = errors.New("webauthn attestation is malformed")
+
+	// ErrAttestationInvalid is returned by VerifyAttestation when the
+	// attestation parses but fails a check the WebAuthn specification
+	// requires: a signature, the RP ID hash, the challenge, the origin, a
+	// flag, or a certificate requirement. The wrapped text names the check and
+	// the specification section.
+	ErrAttestationInvalid = errors.New("webauthn attestation failed verification")
+
+	// ErrAttestationUnsupportedFormat is returned by VerifyAttestation for a
+	// statement format, signature algorithm or credential key type it does not
+	// verify. It is refused rather than skipped, because skipping would report
+	// an unchecked statement as attested.
+	ErrAttestationUnsupportedFormat = errors.New("webauthn attestation format or algorithm is not supported")
+
+	// ErrPolicyRefusal marks a signing failure that is a decision, not a
+	// fault: a policy engine, an approval flow or a human said no. A signer
+	// chain stops on it and never falls through to another signer, because
+	// asking a second signer after the first one refused would route around
+	// the refusal. Signers that refuse wrap this sentinel.
+	ErrPolicyRefusal = errors.New("signing refused by policy")
+
+	// ErrSignerTransient marks a signing failure that a different signer could
+	// reasonably clear, such as a timeout or an unreachable service. A signer
+	// chain falls through only on errors that wrap it; every other error is
+	// terminal, so an error the chain cannot classify stops it. Use
+	// MarkTransient to mark an error.
+	ErrSignerTransient = errors.New("transient signer failure")
+
+	// ErrChainExhausted is returned by a fallback chain when every signer was
+	// tried and every one failed transiently.
+	ErrChainExhausted = errors.New("every signer in the chain failed")
+
+	// ErrQuorumNotMet is returned by a quorum chain when fewer signers
+	// returned a signature than the quorum requires.
+	ErrQuorumNotMet = errors.New("signer quorum was not met")
+
+	// ErrQuorumDisagreement is returned by a quorum chain when signers
+	// returned different signatures. It is a refusal, not a vote: one of them
+	// is wrong, and the chain does not guess which.
+	ErrQuorumDisagreement = errors.New("signers disagree on the signature")
+
+	// ErrSignerRotation is returned by AuthorizeAll when a VersionedSigner
+	// reports a different key version for a second entry in the same batch than
+	// it reported for the first.
+	//
+	// A rotation mid-batch means the first entries were signed by one key and
+	// later entries by another. The resulting batch is not safe to submit: the
+	// account can only verify one of the two key versions, and there is no
+	// guarantee both are still authorized. The caller should simulate again and
+	// rebuild the batch, then sign it in a single pass.
+	//
+	// Address, the two entry indices and both versions are available through the
+	// wrapped SignerRotationError.
+	ErrSignerRotation = errors.New("signer key was rotated during this batch; resubmit with a fresh simulation")
+	// ErrMergePayloadMismatch is returned by MergeEntries when the entries
+	// to be merged have different signing payloads — that is, when at least
+	// one of the payload-affecting fields (arm, address, nonce, expiration
+	// ledger or root invocation) differs between two copies. Merging entries
+	// whose payloads disagree is refused because one of the signatures was
+	// made against a payload the merged entry no longer has, and would fail
+	// on-chain (see docs/multi-party-signing.md).
+	ErrMergePayloadMismatch = errors.New("entries have different signing payloads")
+
+	// ErrMergeSignatureConflict is returned by MergeEntries when two entries
+	// carry different non-void signatures for the same credential node.
+	// A merge that quietly picks a winner yields an entry that looks complete
+	// but fails on-chain, because the displaced signature was made against
+	// the same payload and cannot be recovered.
+	ErrMergeSignatureConflict = errors.New("entries have conflicting signatures for the same node")
+
+	// ErrHostRuleViolation is returned when an entry breaks one of the rules
+	// the Soroban host enforces on an authorization entry's ordering and
+	// canonical form: delegate order, map key order, value depth and form,
+	// the classic multisig vector, and the others HostRules lists with their
+	// rs-soroban-env citations. Every such violation is a *HostRuleError
+	// naming the rule and where in the entry it was found.
+	//
+	// ValidateEntry is the one place these are checked, and AuthorizeEntry and
+	// StreamingSign run it before any signer is asked to sign: the host refuses
+	// such an entry only after the transaction carrying it has paid its fee.
+	ErrHostRuleViolation = errors.New("entry violates a soroban host rule")
+
+	// ErrDelegateDepthLimit is returned when a CAP-71-01 delegate tree is
+	// deeper than the host can read, or deeper than soroauth's MaxDelegateDepth.
+	//
+	// The host reads a delegate tree recursively against its depth budget of
+	// HostDepthLimit levels and refuses the entry with Error(Context,
+	// ExceededLimit) once a delegate at depth k with signature s needs more than
+	// that: k + 1 + depth(s) levels (rs-soroban-env soroban-env-host
+	// src/auth.rs:2163-2209, budget/limits.rs:41). soroauth caps the depth at
+	// MaxDelegateDepth, below the host's limit, so that every tree it signs can
+	// also be decoded by DecodeAuthorizationEntry. WithDelegates, ValidateEntry,
+	// AuthorizeEntry and StreamingSign all refuse an over-limit tree before a
+	// signature exists. It always arrives inside a *HostRuleError for
+	// RuleDelegateDepth, so errors.Is(err, ErrHostRuleViolation) also matches,
+	// and a tree deeper than MaxDelegateDepth matches ErrDecodeLimit as well.
+	ErrDelegateDepthLimit = errors.New("delegate tree exceeds the depth limit")
 )
 
 // NoMatchingCredentialNodeError is returned when no credential node in the
@@ -462,3 +580,53 @@ func (e *NonceAlreadyReservedError) Error() string {
 func (e *NonceAlreadyReservedError) Unwrap() error {
 	return ErrNonceAlreadyReserved
 }
+
+// SignerRotationError is returned by AuthorizeAll when a VersionedSigner
+// reports a different key version for a second entry in the same batch. It
+// exposes the address, both entry indices and both key versions as fields so
+// callers can recover them with errors.As instead of parsing the error string.
+//
+// It wraps ErrSignerRotation, so errors.Is keeps matching the sentinel.
+type SignerRotationError struct {
+	// Address is the signer address whose key version changed mid-batch.
+	Address string
+	// FirstEntry is the index of the entry the first version signed.
+	FirstEntry int
+	// SecondEntry is the index of the entry that produced the rotation.
+	SecondEntry int
+	// FirstVersion is the key version reported after signing FirstEntry.
+	FirstVersion string
+	// SecondVersion is the key version reported after signing SecondEntry.
+	SecondVersion string
+}
+
+// Error implements error.
+func (e *SignerRotationError) Error() string { return ErrSignerRotation.Error() }
+
+// Unwrap returns ErrSignerRotation so errors.Is keeps working.
+func (e *SignerRotationError) Unwrap() error { return ErrSignerRotation }
+
+// NonceDuplicateError is returned by CheckBatchNonces and by AuthorizeAll when
+// two address entries for the same address carry the same nonce. It exposes the
+// address, both entry indices and the nonce as fields so callers can recover
+// them with errors.As instead of parsing the error string.
+//
+// It wraps ErrNonceDuplicate, so errors.Is keeps matching the sentinel. The
+// Error text is exactly the sentinel's text; the detail is in the surrounding
+// message and in these fields.
+type NonceDuplicateError struct {
+	// Address is the address whose two entries share a nonce.
+	Address string
+	// FirstIndex is the index of the first entry with this address and nonce.
+	FirstIndex int
+	// SecondIndex is the index of the later entry that collides with it.
+	SecondIndex int
+	// Nonce is the value that appeared twice.
+	Nonce int64
+}
+
+// Error implements error.
+func (e *NonceDuplicateError) Error() string { return ErrNonceDuplicate.Error() }
+
+// Unwrap returns ErrNonceDuplicate so errors.Is keeps working.
+func (e *NonceDuplicateError) Unwrap() error { return ErrNonceDuplicate }

@@ -3,7 +3,8 @@ package soroauth
 import (
 	"context"
 	"encoding/json"
-	"errors"
+	"fmt"
+	"math"
 	"reflect"
 	"strings"
 	"testing"
@@ -465,7 +466,7 @@ func TestInspectRejects(t *testing.T) {
 			if err == nil {
 				t.Fatalf("Inspect succeeded, returning %+v", got)
 			}
-			if tt.wantErr != nil && !errors.Is(err, tt.wantErr) {
+			if tt.wantErr != nil && !sentinelIs(err, tt.wantErr) {
 				t.Errorf("error %q does not match %q", err, tt.wantErr)
 			}
 			if tt.wantMsg != "" && !strings.Contains(err.Error(), tt.wantMsg) {
@@ -475,6 +476,37 @@ func TestInspectRejects(t *testing.T) {
 				t.Error("Inspect returned info alongside an error")
 			}
 		})
+	}
+}
+
+// TestInspectRejectsUnsupportedFunctionType asserts that Inspect returns
+// ErrUnsupportedFunctionType for an invocation whose function type is not
+// handled by this library.
+func TestInspectRejectsUnsupportedFunctionType(t *testing.T) {
+	entry := xdr.SorobanAuthorizationEntry{
+		Credentials: xdr.SorobanCredentials{
+			Type: xdr.SorobanCredentialsTypeSorobanCredentialsAddressV2,
+			AddressV2: &xdr.SorobanAddressCredentials{
+				Address: mustParse(t, testKeypair(t, "soroauth-inspect-unsupported").Address()),
+				Nonce:   xdr.Int64(1),
+			},
+		},
+		RootInvocation: xdr.SorobanAuthorizedInvocation{
+			Function: xdr.SorobanAuthorizedFunction{
+				Type: xdr.SorobanAuthorizedFunctionType(99),
+			},
+		},
+	}
+
+	got, err := Inspect(entry)
+	if err == nil {
+		t.Fatal("Inspect succeeded on an unsupported function type, want an error")
+	}
+	if !sentinelIs(err, ErrUnsupportedFunctionType) {
+		t.Errorf("Inspect returned %q, want %q", err, ErrUnsupportedFunctionType)
+	}
+	if got.CredentialType != "" {
+		t.Errorf("Inspect returned EntryInfo alongside an error: %+v", got)
 	}
 }
 
@@ -577,6 +609,32 @@ func TestInspectEmptyUnionArms(t *testing.T) {
 			assert.Equal(t, EntryInfo{}, info,
 				"Inspect must not return a populated EntryInfo alongside an error")
 		})
+		// handled by this library.
+		entry := xdr.SorobanAuthorizationEntry{
+			Credentials: xdr.SorobanCredentials{
+				Type: xdr.SorobanCredentialsTypeSorobanCredentialsAddressV2,
+				AddressV2: &xdr.SorobanAddressCredentials{
+					Address: mustParse(t, testKeypair(t, "soroauth-inspect-unsupported").Address()),
+					Nonce:   xdr.Int64(1),
+				},
+			},
+			RootInvocation: xdr.SorobanAuthorizedInvocation{
+				Function: xdr.SorobanAuthorizedFunction{
+					Type: xdr.SorobanAuthorizedFunctionType(99),
+				},
+			},
+		}
+
+		got, err := Inspect(entry)
+		if err == nil {
+			t.Fatal("Inspect succeeded on an unsupported function type, want an error")
+		}
+		if !sentinelIs(err, ErrUnsupportedFunctionType) {
+			t.Errorf("Inspect returned %q, want %q", err, ErrUnsupportedFunctionType)
+		}
+		if got.CredentialType != "" {
+			t.Errorf("Inspect returned EntryInfo alongside an error: %+v", got)
+		}
 	}
 }
 
@@ -621,6 +679,196 @@ func FuzzInspect(f *testing.F) {
 			if !reflect.DeepEqual(info, EntryInfo{}) {
 				t.Errorf("Inspect returned a non-empty EntryInfo alongside an error: %+v, err: %v", info, err)
 			}
+		}
+	})
+}
+
+// TestEntryInfoStringGolden verifies the String() output matches the golden format.
+// This test ensures that formatting changes are visible as diffs rather than surprises.
+func TestEntryInfoStringGolden(t *testing.T) {
+	tests := []struct {
+		name string
+		info EntryInfo
+		want string
+	}{
+		{
+			name: "source account",
+			info: EntryInfo{
+				CredentialType: CredentialTypeSourceAccount,
+				TopLevelSigned: false,
+			},
+			want: "(no address) (unsigned) [source_account]\n",
+		},
+		{
+			name: "address v2 signed",
+			info: EntryInfo{
+				CredentialType:   CredentialTypeAddressV2,
+				Address:          "GC33NWBJFXQSQMD3AMHTFEFT36IH5ZBG24L5RZMQGKO2SPBTVB74VZI5",
+				TopLevelSigned:   true,
+				Nonce:            42,
+				ValidUntilLedger: 1234567,
+				AddressBound:     true,
+			},
+			want: "GC33NWBJFXQSQMD3AMHTFEFT36IH5ZBG24L5RZMQGKO2SPBTVB74VZI5 (signed) [address_v2]\n  nonce: 42\n  valid until ledger: 1234567\n  address-bound: yes\n",
+		},
+		{
+			name: "address with delegates unsigned",
+			info: EntryInfo{
+				CredentialType: CredentialTypeAddressWithDelegates,
+				Address:        "GTOP",
+				TopLevelSigned: false,
+				AddressBound:   true,
+				Delegates: []NodeInfo{
+					{Address: "GA", Signed: true, Shape: &SignatureShape{Type: SignatureShapeMap, Description: "map structure signature"}},
+					{Address: "GB", Signed: false},
+				},
+			},
+			want: "GTOP (unsigned) [address_with_delegates]\n  address-bound: yes\n\ndelegate tree:\n├── GA (signed)\n              shape: map structure signature\n└── GB (unsigned)\n",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := tt.info.String()
+			if got != tt.want {
+				t.Errorf("String() output mismatch:\n got:\n%s want:\n%s", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestEntryInfoStringDoesNotPanic verifies String() never panics on pathological values.
+func TestEntryInfoStringDoesNotPanic(t *testing.T) {
+	// Very deep delegate tree (within MaxDecodeDepth)
+	deep := EntryInfo{
+		CredentialType: CredentialTypeAddressWithDelegates,
+		Address:        "GTOP",
+		TopLevelSigned: true,
+	}
+	cursor := &deep.Delegates
+	for i := 0; i < 50; i++ {
+		*cursor = []NodeInfo{{Address: fmt.Sprintf("G%d", i), Signed: i%2 == 0}}
+		cursor = &(*cursor)[0].Nested
+	}
+	_ = deep.String() // Should not panic
+
+	// Very large numbers
+	large := EntryInfo{
+		CredentialType:   CredentialTypeAddressV2,
+		Address:          "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+		TopLevelSigned:   true,
+		Nonce:            math.MaxInt64,
+		ValidUntilLedger: math.MaxUint32,
+		AddressBound:     true,
+		RootContract:     "C" + strings.Repeat("A", 50),
+		RootFunction:     "transfer",
+		SubInvocations:   1000000,
+	}
+	_ = large.String() // Should not panic
+
+	// Empty strings
+	empty := EntryInfo{}
+	_ = empty.String() // Should not panic
+}
+
+func TestEntryInfoSigningStatus(t *testing.T) {
+	ctx := context.Background()
+	top := testKeypair(t, "soroauth-preimage-signer")
+	sign := func(t *testing.T, entry xdr.SorobanAuthorizationEntry, address string) xdr.SorobanAuthorizationEntry {
+		t.Helper()
+		signed, err := AuthorizeEntry(ctx, entry, NewEd25519Signer(keypairForAddress(t, address)),
+			testValidUntilLedger, network.TestNetworkPassphrase, ForAddress(address))
+		if err != nil {
+			t.Fatalf("signing for %s: %v", address, err)
+		}
+		return signed
+	}
+	status := func(t *testing.T, entry xdr.SorobanAuthorizationEntry) SigningStatus {
+		t.Helper()
+		info, err := Inspect(entry)
+		if err != nil {
+			t.Fatalf("Inspect returned an unexpected error: %v", err)
+		}
+		return info.SigningStatus()
+	}
+
+	t.Run("source account needs no signature", func(t *testing.T) {
+		entry := entryForArm(t, xdr.SorobanCredentialsTypeSorobanCredentialsSourceAccount, 42)
+		if got := status(t, entry); got != SigningNotRequired {
+			t.Errorf("SigningStatus() = %q, want %q", got, SigningNotRequired)
+		}
+	})
+
+	for _, armType := range []xdr.SorobanCredentialsType{
+		xdr.SorobanCredentialsTypeSorobanCredentialsAddress,
+		xdr.SorobanCredentialsTypeSorobanCredentialsAddressV2,
+	} {
+		t.Run(armType.String(), func(t *testing.T) {
+			// entryForArm leaves the signature as an empty ScvVec, which
+			// Inspect counts as unsigned.
+			entry := entryForArm(t, armType, 42)
+			if got := status(t, entry); got != SigningIncomplete {
+				t.Errorf("unsigned (empty ScvVec): SigningStatus() = %q, want %q", got, SigningIncomplete)
+			}
+			voided := entryForArm(t, armType, 42)
+			if voided.Credentials.Address != nil {
+				voided.Credentials.Address.Signature = xdr.ScVal{Type: xdr.ScValTypeScvVoid}
+			} else {
+				voided.Credentials.AddressV2.Signature = xdr.ScVal{Type: xdr.ScValTypeScvVoid}
+			}
+			if got := status(t, voided); got != SigningIncomplete {
+				t.Errorf("unsigned (Void): SigningStatus() = %q, want %q", got, SigningIncomplete)
+			}
+			if got := status(t, sign(t, entry, top.Address())); got != SigningComplete {
+				t.Errorf("signed: SigningStatus() = %q, want %q", got, SigningComplete)
+			}
+		})
+	}
+
+	t.Run("delegates tree", func(t *testing.T) {
+		base := entryForArm(t, xdr.SorobanCredentialsTypeSorobanCredentialsAddressV2, 42)
+		d1 := testKeypair(t, "soroauth-delegate-1").Address()
+		d2 := testKeypair(t, "soroauth-delegate-2").Address()
+		nested := testKeypair(t, "soroauth-delegate-nested-1").Address()
+		entry, err := WithDelegates(base, testValidUntilLedger, []Delegate{
+			{Address: d1, Nested: []Delegate{{Address: nested}}},
+			{Address: d2},
+		}, nil)
+		if err != nil {
+			t.Fatalf("building the entry: %v", err)
+		}
+
+		if got := status(t, entry); got != SigningIncomplete {
+			t.Errorf("nothing signed: SigningStatus() = %q, want %q", got, SigningIncomplete)
+		}
+
+		// Everything signed except the nested delegate: the top-level node
+		// and both first-level delegates are signed, so only a walk that
+		// reaches the nested level gets this right.
+		partial := sign(t, sign(t, sign(t, entry, top.Address()), d1), d2)
+		if got := status(t, partial); got != SigningIncomplete {
+			t.Errorf("nested delegate unsigned: SigningStatus() = %q, want %q", got, SigningIncomplete)
+		}
+
+		// Every delegate signed but the top-level node left Void.
+		delegatesOnly := sign(t, sign(t, sign(t, entry, d1), d2), nested)
+		if got := status(t, delegatesOnly); got != SigningIncomplete {
+			t.Errorf("top-level node unsigned: SigningStatus() = %q, want %q", got, SigningIncomplete)
+		}
+
+		full := sign(t, partial, nested)
+		if got := status(t, full); got != SigningComplete {
+			t.Errorf("every node signed: SigningStatus() = %q, want %q", got, SigningComplete)
+		}
+	})
+
+	t.Run("unknown credential type fails closed", func(t *testing.T) {
+		info := EntryInfo{CredentialType: "address_v3", TopLevelSigned: true}
+		if got := info.SigningStatus(); got != SigningIncomplete {
+			t.Errorf("SigningStatus() = %q, want %q", got, SigningIncomplete)
+		}
+		if got := (EntryInfo{}).SigningStatus(); got != SigningIncomplete {
+			t.Errorf("zero EntryInfo: SigningStatus() = %q, want %q", got, SigningIncomplete)
 		}
 	})
 }

@@ -11,8 +11,8 @@ import (
 	"github.com/stellar/go-stellar-sdk/xdr"
 )
 
-// testKeypair derives a deterministic public test keypair from a label. These
-// keys are public by construction and must never be funded on mainnet.
+// testKeypair derives a public test keypair from a label; see
+// CONTRIBUTING.md#deterministic-test-keys.
 func testKeypair(t testing.TB, label string) *keypair.Full {
 	t.Helper()
 	kp, err := keypair.FromRawSeed(sha256.Sum256([]byte(label)))
@@ -270,25 +270,33 @@ func TestParseAddressRejectsNonCanonicalEncodings(t *testing.T) {
 			address:    strings.ToUpper(account[:1]) + strings.ToLower(account[1:]),
 			wantReason: "base32 decode failed",
 		},
+		// Whitespace and '=' are outside the base32 alphabet, so strkey
+		// refuses them at the decode layer, before it reaches the
+		// canonicality check that reports "non-canonical". Both layers
+		// refuse, which is what ParseAddress documents; only which layer
+		// speaks first differs, and go-stellar-sdk v0.9.0 moved these four
+		// from the canonicality check to the decoder. The guarantee under
+		// test is the refusal and the zero-value return, asserted below for
+		// every case.
 		{
 			name:       "leading whitespace",
 			address:    " " + account,
-			wantReason: "non-canonical",
+			wantReason: "base32 decode failed",
 		},
 		{
 			name:       "trailing whitespace",
 			address:    account + " ",
-			wantReason: "non-canonical",
+			wantReason: "base32 decode failed",
 		},
 		{
 			name:       "trailing newline",
 			address:    account + "\n",
-			wantReason: "non-canonical",
+			wantReason: "base32 decode failed",
 		},
 		{
 			name:       "base32 padding",
 			address:    account + "=",
-			wantReason: "non-canonical",
+			wantReason: "base32 decode failed",
 		},
 		{
 			name:       "extra trailing character",

@@ -19,7 +19,7 @@ const payloadUsage = `soroauth payload — print the signing preimage and payloa
 
 usage:
   soroauth payload --entry <base64|-> (--valid-until <ledger> | --valid-for <ledgers>) \
-                   --network <name|passphrase> [--rpc-url <url>] [--json]
+                   --network <name|passphrase> [--rpc-url <url>] [--config <path>] [--json]
 
 Give exactly one of --valid-until (an absolute ledger) or --valid-for (a
 lifetime in ledgers, added to the current ledger). --valid-for needs an RPC
@@ -48,6 +48,12 @@ With --json, prints a single JSON object with fields "preimage" and "payload"
 for a single entry, or an array of objects with those fields plus
 "operation_index", "entry_index" and "source_account" for an envelope. On
 error, prints a JSON object with field "error" to stdout and exits non-zero.
+
+--network accepts testnet, futurenet, public, rpc (fetch from RPC endpoint),
+or a literal network passphrase. When rpc is given, the passphrase is fetched
+from the configured RPC endpoint (--rpc-url or $SOROAUTH_RPC_URL) and printed
+so the caller sees which network they are computing the payload for. A fetch
+failure is an error, never a fall-through to a default network.
 `
 
 type payloadOutput struct {
@@ -75,6 +81,7 @@ func runPayload(args []string, stdout, stderr io.Writer, getenv func(string) str
 // --valid-for falls back to $SOROAUTH_RPC_URL.
 func runPayloadWithStdin(args []string, stdout, stderr io.Writer, getenv func(string) string, stdin io.Reader) error {
 	flags := flag.NewFlagSet("payload", flag.ContinueOnError)
+	registerVerbosityFlags(flags)
 	flags.SetOutput(stderr)
 	flags.Usage = func() {
 		fmt.Fprint(stderr, payloadUsage)
@@ -82,37 +89,50 @@ func runPayloadWithStdin(args []string, stdout, stderr io.Writer, getenv func(st
 		flags.PrintDefaults()
 	}
 
+	configFlag := flags.String("config", "", "path to CLI configuration file (default $SOROAUTH_CONFIG or ~/.config/soroauth/config.json)")
 	entryFlag := flags.String("entry", "", "the authorization entry or transaction envelope, as base64 XDR or -")
 	validUntil := flags.Uint("valid-until", 0, "the last ledger at which the signature is valid")
 	validFor := flags.Uint64("valid-for", 0, "the signature lifetime in ledgers, resolved against the current ledger (needs --rpc-url)")
 	rpcURL := flags.String("rpc-url", "", "RPC endpoint used to resolve --valid-for (default $SOROAUTH_RPC_URL)")
-	networkFlag := flags.String("network", "", "testnet, public, or a literal network passphrase")
+	networkFlag := flags.String("network", "", "testnet, futurenet, public, or a literal network passphrase")
 	jsonFlag := flags.Bool("json", false, "output as JSON")
 
 	if err := flags.Parse(args); err != nil {
 		return newErrorf(ExitUsageError, "%w", err)
 	}
 
-	resolvedEntry, err := resolveEntryArg(*entryFlag, stdin)
+	set := visitedFlags(flags)
+	cfg, err := loadConfig(*configFlag, getenv)
 	if err != nil {
 		return writeJSONError(stdout, *jsonFlag, err)
+	}
+	jsonMode, err := resolveJSONMode(set, *jsonFlag, getenv, cfg)
+	if err != nil {
+		return writeJSONError(stdout, *jsonFlag, err)
+	}
+
+	resolvedEntry, err := resolveEntryArg(*entryFlag, stdin)
+	if err != nil {
+		return writeJSONError(stdout, jsonMode, err)
 	}
 
 	input, err := decodeEntryOrEnvelope(resolvedEntry)
 	if err != nil {
-		return writeJSONError(stdout, *jsonFlag, err)
+		return writeJSONError(stdout, jsonMode, err)
 	}
-	passphrase, err := resolveNetwork(*networkFlag)
+	resolvedNet := resolveNetworkValue(set, *networkFlag, getenv, cfg).Value
+	resolvedRPC := resolveRPCURLValue(set, *rpcURL, getenv, cfg, "").Value
+	passphrase, err := resolveNetwork(context.Background(), resolvedNet, resolvedRPC, stderr, getenv, fetchNetworkPassphrase)
 	if err != nil {
-		return writeJSONError(stdout, *jsonFlag, err)
+		return writeJSONError(stdout, jsonMode, err)
 	}
-	expiration, err := resolveValidUntil(context.Background(), uint64(*validUntil), *validFor, resolveRPCURL(*rpcURL, getenv), fetchLatestLedger)
+	expiration, err := resolveValidUntil(context.Background(), uint64(*validUntil), *validFor, resolvedRPC, fetchLatestLedger)
 	if err != nil {
-		return writeJSONError(stdout, *jsonFlag, err)
+		return writeJSONError(stdout, jsonMode, err)
 	}
 
 	if input.IsEnvelope {
-		return runPayloadEnvelope(stdout, input.Envelope, expiration, passphrase, *jsonFlag)
+		return runPayloadEnvelope(stdout, input.Envelope, expiration, passphrase, jsonMode)
 	}
 
 	preimage, err := soroauth.Preimage(input.Entry, expiration, passphrase)
@@ -124,18 +144,26 @@ func runPayloadWithStdin(args []string, stdout, stderr io.Writer, getenv func(st
 		} else {
 			exitCode = ExitVerificationFailed
 		}
-		return writeJSONError(stdout, *jsonFlag, newErrorf(exitCode, "%w", err))
+		return writeJSONError(stdout, jsonMode, newErrorf(exitCode, "%w", err))
 	}
 	payload, err := soroauth.Payload(preimage)
 	if err != nil {
-		return writeJSONError(stdout, *jsonFlag, newErrorf(ExitGeneralError, "%w", err))
+		return writeJSONError(stdout, jsonMode, newErrorf(ExitGeneralError, "%w", err))
+	}
+	if flagVerbose(flags) {
+		info, inspectErr := soroauth.Inspect(input.Entry)
+		arm := "unknown"
+		if inspectErr == nil {
+			arm = info.CredentialType
+		}
+		fmt.Fprintf(stderr, "soroauth: payload: arm=%s expiration=%d payload_bytes=%d\n", arm, expiration, len(payload))
 	}
 	encoded, err := xdr.MarshalBase64(preimage)
 	if err != nil {
-		return writeJSONError(stdout, *jsonFlag, newErrorf(ExitGeneralError, "encoding the preimage: %w", err))
+		return writeJSONError(stdout, jsonMode, newErrorf(ExitGeneralError, "encoding the preimage: %w", err))
 	}
 
-	if *jsonFlag {
+	if jsonMode {
 		out := payloadOutput{Preimage: encoded, Payload: hex.EncodeToString(payload[:])}
 		enc := json.NewEncoder(stdout)
 		enc.SetEscapeHTML(false)

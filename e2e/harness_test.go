@@ -13,11 +13,14 @@ package e2e
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -31,11 +34,14 @@ import (
 	"github.com/stellar/go-stellar-sdk/xdr"
 
 	"github.com/soroauth/soroauth-go"
+	"github.com/soroauth/soroauth-go/rpcflow/rpcfixture"
 )
 
 const (
-	defaultRPCURL   = "https://soroban-testnet.stellar.org"
-	explorerBaseURL = "https://stellar.expert/explorer/testnet/tx/"
+	rpcRecordDirEnv   = "SOROAUTH_E2E_RPC_RECORD_DIR"
+	rpcReplayDirEnv   = "SOROAUTH_E2E_RPC_REPLAY_DIR"
+	fixtureRPCURL     = "https://rpcfixture.invalid"
+	testnetPassphrase = "Test SDF Network ; September 2015"
 )
 
 // scenarioResult is one recorded outcome, collected for RESULTS.md.
@@ -63,11 +69,11 @@ var (
 )
 
 func record(r scenarioResult) {
-	if r.TxHash != "" {
-		r.ExplorerURL = explorerBaseURL + r.TxHash
-	}
 	resultsMu.Lock()
 	defer resultsMu.Unlock()
+	if r.TxHash != "" && runExplorerBase != "" {
+		r.ExplorerURL = runExplorerBase + r.TxHash
+	}
 	results = append(results, r)
 }
 
@@ -75,27 +81,90 @@ func record(r scenarioResult) {
 type harness struct {
 	client          *rpcclient.Client
 	url             string
+	kind            networkKind
 	passphrase      string
 	protocolVersion uint32
 	friendbotURL    string
+	// funder is the account that funds test accounts by transfer when one is
+	// configured. It is nil when funding goes through friendbot instead.
+	funder          *keypair.Full
+	scenarioName    string
+	deterministic   bool
+	deploymentMu    sync.Mutex
+	deploymentIndex uint32
+	recorder        *rpcfixture.Recorder
+	replayer        *rpcfixture.Replayer
+	fixtureMetadata rpcfixture.Metadata
 }
 
 // newHarness connects to the RPC named by SOROAUTH_RPC_URL and verifies it with
 // a live call before anything relies on it. A wrong or stale URL would
 // otherwise surface much later as a confusing signing failure.
+//
+// The network is chosen by configuration, not compiled in: SOROAUTH_RPC_URL
+// points at testnet, a quickstart container, or anything else that speaks RPC,
+// and the passphrase, protocol version and friendbot endpoint are read from the
+// live network rather than assumed. A local network may run a different
+// protocol version, so it is reported rather than compared against testnet.
 func newHarness(t *testing.T) *harness {
 	t.Helper()
 
-	url := os.Getenv("SOROAUTH_RPC_URL")
-	if url == "" {
-		url = defaultRPCURL
+	recordDir := strings.TrimSpace(os.Getenv(rpcRecordDirEnv))
+	replayDir := strings.TrimSpace(os.Getenv(rpcReplayDirEnv))
+	if recordDir != "" && replayDir != "" {
+		t.Fatalf("%s and %s cannot both be set", rpcRecordDirEnv, rpcReplayDirEnv)
 	}
 
-	client := rpcclient.NewClient(url, nil)
+	scenarioName := strings.NewReplacer("/", "__", " ", "_").Replace(t.Name())
+	var (
+		url      string
+		recorder *rpcfixture.Recorder
+		replayer *rpcfixture.Replayer
+		fixture  rpcfixture.Fixture
+		err      error
+	)
+	switch {
+	case replayDir != "":
+		fixture, err = rpcfixture.LoadFile(filepath.Join(replayDir, scenarioName+".json"))
+		if err != nil {
+			t.Fatalf("loading RPC session for %s: %v", t.Name(), err)
+		}
+		if fixture.Metadata.NetworkPassphrase != testnetPassphrase {
+			t.Fatalf("RPC session network is %q, want Stellar testnet", fixture.Metadata.NetworkPassphrase)
+		}
+		replayer, err = rpcfixture.NewReplayer(fixture)
+		if err != nil {
+			t.Fatalf("creating strict RPC replayer for %s: %v", t.Name(), err)
+		}
+		url = fixtureRPCURL
+	case recordDir != "":
+		url = resolveRPCURL(os.Getenv)
+		recorder = rpcfixture.NewRecorder(nil)
+	default:
+		url = resolveRPCURL(os.Getenv)
+	}
+
+	var client *rpcclient.Client
+	switch {
+	case replayer != nil:
+		client = rpcclient.NewClient(url, &http.Client{Transport: replayer})
+	case recorder != nil:
+		client = rpcclient.NewClient(url, &http.Client{Transport: recorder})
+	default:
+		client = rpcclient.NewClient(url, nil)
+	}
 	t.Cleanup(func() { _ = client.Close() })
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+
+	var versionInfo rpc.GetVersionInfoResponse
+	if recorder != nil || replayer != nil {
+		versionInfo, err = client.GetVersionInfo(ctx)
+		if err != nil {
+			t.Fatalf("the RPC at %s did not answer getVersionInfo: %v", url, err)
+		}
+	}
 
 	network, err := client.GetNetwork(ctx)
 	if err != nil {
@@ -103,6 +172,12 @@ func newHarness(t *testing.T) *harness {
 	}
 	if network.Passphrase == "" {
 		t.Fatalf("the RPC at %s reported no network passphrase", url)
+	}
+	if recorder != nil && network.Passphrase != testnetPassphrase {
+		t.Fatalf("refusing to record deterministic e2e test keys on non-testnet network %q", network.Passphrase)
+	}
+	if recorder != nil && funderSeed(os.Getenv) != "" {
+		t.Fatalf("RPC session recording requires friendbot funding; unset %s so funding does not add unrepeatable account-creation RPC calls", "SOROAUTH_FUNDER_SEED")
 	}
 
 	health, err := client.GetHealth(ctx)
@@ -118,27 +193,131 @@ func newHarness(t *testing.T) *harness {
 		t.Fatalf("the RPC at %s did not answer getLatestLedger: %v", url, err)
 	}
 
+	kind := classifyNetwork(network.Passphrase)
+	if replayer != nil {
+		if versionInfo.Version != fixture.Metadata.RPCVersion {
+			t.Fatalf("replayed RPC version is %q, fixture metadata says %q", versionInfo.Version, fixture.Metadata.RPCVersion)
+		}
+		if network.Passphrase != fixture.Metadata.NetworkPassphrase {
+			t.Fatalf("replayed network passphrase is %q, fixture metadata says %q", network.Passphrase, fixture.Metadata.NetworkPassphrase)
+		}
+		if int(ledger.ProtocolVersion) != fixture.Metadata.ProtocolVersion {
+			t.Fatalf("replayed protocol version is %d, fixture metadata says %d", ledger.ProtocolVersion, fixture.Metadata.ProtocolVersion)
+		}
+	}
+	friendbot := friendbotURL(kind, network.FriendbotURL, os.Getenv)
+
+	var funder *keypair.Full
+	if replayer == nil && funderSeed(os.Getenv) != "" {
+		seed := funderSeed(os.Getenv)
+		funder, err = keypair.ParseFull(seed)
+		if err != nil {
+			t.Fatalf("SOROAUTH_FUNDER_SEED is not a valid secret seed: %v", err)
+		}
+	}
+	switch {
+	case replayer != nil:
+		t.Log("funding:          skipped (RPC responses replay from fixture)")
+	case funder != nil:
+		t.Logf("funding:          transferring from %s (SOROAUTH_FUNDER_SEED)", funder.Address())
+	case friendbot != "":
+		t.Logf("funding:          friendbot at %s", friendbot)
+	default:
+		t.Fatalf("no way to fund accounts on %s: set SOROAUTH_FRIENDBOT_URL or SOROAUTH_FUNDER_SEED", url)
+	}
+
 	t.Logf("rpc:              %s", url)
+	t.Logf("network:          %s", kind)
 	t.Logf("passphrase:       %s", network.Passphrase)
 	t.Logf("protocol version: %d", ledger.ProtocolVersion)
 	t.Logf("latest ledger:    %d", ledger.Sequence)
 
 	noteRun(network.Passphrase, url, ledger.ProtocolVersion)
 
-	return &harness{
+	h := &harness{
 		client:          client,
 		url:             url,
+		kind:            kind,
 		passphrase:      network.Passphrase,
 		protocolVersion: ledger.ProtocolVersion,
-		friendbotURL:    network.FriendbotURL,
+		friendbotURL:    friendbot,
+		funder:          funder,
+		scenarioName:    scenarioName,
+		deterministic:   recorder != nil || replayer != nil,
+		recorder:        recorder,
+		replayer:        replayer,
+		fixtureMetadata: fixture.Metadata,
 	}
+	if recorder != nil {
+		h.fixtureMetadata = rpcfixture.Metadata{
+			RPCVersion:        versionInfo.Version,
+			ProtocolVersion:   int(ledger.ProtocolVersion),
+			NetworkPassphrase: network.Passphrase,
+			LatestLedger:      ledger.Sequence,
+			RecordedAt:        time.Now().UTC().Format(time.RFC3339),
+		}
+		t.Cleanup(func() { h.writeRPCFixture(t, recordDir) })
+	}
+	if replayer != nil {
+		t.Cleanup(func() {
+			if unused := replayer.Unused(); len(unused) != 0 {
+				t.Errorf("RPC session left unused exchanges: %v", unused)
+			}
+			if mismatches := replayer.Mismatches(); len(mismatches) != 0 {
+				t.Errorf("RPC session rejected requests: %v", mismatches)
+			}
+		})
+	}
+	return h
 }
 
-// newAccount generates a keypair and funds it with friendbot.
+func (h *harness) writeRPCFixture(t *testing.T, dir string) {
+	t.Helper()
+	if t.Failed() {
+		return
+	}
+	fixture, err := h.recorder.Fixture(h.fixtureMetadata)
+	if err != nil {
+		t.Errorf("building the RPC session fixture: %v", err)
+		return
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Errorf("creating RPC fixture directory %s: %v", dir, err)
+		return
+	}
+	path := filepath.Join(dir, h.scenarioName+".json")
+	if err := fixture.WriteFile(path); err != nil {
+		t.Errorf("writing RPC session fixture %s: %v", path, err)
+		return
+	}
+	t.Logf("wrote RPC session fixture: %s (%d exchanges)", path, len(fixture.Exchanges))
+}
+
+func rpcFixtureModeEnabled() bool {
+	return strings.TrimSpace(os.Getenv(rpcRecordDirEnv)) != "" ||
+		strings.TrimSpace(os.Getenv(rpcReplayDirEnv)) != ""
+}
+
+func deterministicCryptoSeed(label string) uint64 {
+	sum := sha256.Sum256([]byte("soroauth-e2e-crypto:" + label))
+	return binary.BigEndian.Uint64(sum[:8])
+}
+
+// newAccount creates a test keypair and funds it. Recording/replay uses
+// scenario-scoped deterministic test keys, and recording is restricted to
+// testnet above so those known keys can never be funded on mainnet.
 func (h *harness) newAccount(t *testing.T, label string) *keypair.Full {
 	t.Helper()
 
-	kp, err := keypair.Random()
+	var (
+		kp  *keypair.Full
+		err error
+	)
+	if h.deterministic {
+		kp, err = keypair.FromRawSeed(sha256.Sum256([]byte("soroauth-e2e:" + h.scenarioName + ":" + label)))
+	} else {
+		kp, err = keypair.Random()
+	}
 	if err != nil {
 		t.Fatalf("generating a keypair for %s: %v", label, err)
 	}
@@ -147,14 +326,29 @@ func (h *harness) newAccount(t *testing.T, label string) *keypair.Full {
 	return kp
 }
 
-// fund asks friendbot for a funded account, retrying briefly: friendbot is a
-// shared testnet service and an occasional failure is not a test failure.
+// fund funds an account, using the funder transfer when one is configured and
+// friendbot otherwise.
+//
+// A local quickstart can be run with friendbot disabled, so funding must not
+// depend on it. SOROAUTH_FUNDER_SEED names an already-funded account — the
+// quickstart's root account, typically — whose transfer creates the test
+// account without asking any service. When there is no funder, friendbot is
+// used: the network's own, which a quickstart advertises, or testnet's.
 func (h *harness) fund(t *testing.T, address string) {
 	t.Helper()
 
-	friendbot := h.friendbotURL
-	if friendbot == "" {
-		friendbot = "https://friendbot.stellar.org/"
+	if h.replayer != nil {
+		return
+	}
+
+	if h.funder != nil {
+		h.fundByTransfer(t, address, h.funder)
+		return
+	}
+
+	if h.friendbotURL == "" {
+		t.Fatalf("no funder configured and the network advertises no friendbot; " +
+			"set SOROAUTH_FUNDER_SEED to an already-funded account")
 	}
 
 	var lastErr error
@@ -163,7 +357,7 @@ func (h *harness) fund(t *testing.T, address string) {
 			time.Sleep(time.Duration(attempt) * 2 * time.Second)
 		}
 
-		resp, err := http.Get(fmt.Sprintf("%s?addr=%s", friendbot, address))
+		resp, err := http.Get(fmt.Sprintf("%s?addr=%s", h.friendbotURL, address))
 		if err != nil {
 			lastErr = err
 			continue
@@ -182,6 +376,38 @@ func (h *harness) fund(t *testing.T, address string) {
 		lastErr = fmt.Errorf("friendbot returned %d: %s", resp.StatusCode, truncate(string(body), 300))
 	}
 	t.Fatalf("could not fund %s: %v", address, lastErr)
+}
+
+// fundByTransfer creates and funds address with a CreateAccount operation from
+// an already-funded source. It is the friendbot-free path.
+func (h *harness) fundByTransfer(t *testing.T, address string, funder *keypair.Full) {
+	t.Helper()
+
+	account := h.account(t, funder.Address())
+	tx, err := txnbuild.NewTransaction(txnbuild.TransactionParams{
+		SourceAccount:        account,
+		IncrementSequenceNum: true,
+		Operations: []txnbuild.Operation{&txnbuild.CreateAccount{
+			Destination: address,
+			Amount:      "10000",
+		}},
+		BaseFee:       txnbuild.MinBaseFee,
+		Preconditions: txnbuild.Preconditions{TimeBounds: txnbuild.NewInfiniteTimeout()},
+	})
+	if err != nil {
+		t.Fatalf("building the funding transaction for %s: %v", address, err)
+	}
+
+	signed, err := tx.Sign(h.passphrase, funder)
+	if err != nil {
+		t.Fatalf("signing the funding transaction for %s: %v", address, err)
+	}
+
+	result := h.send(t, signed)
+	if result.Status != rpc.TransactionStatusSuccess {
+		t.Fatalf("funding %s from %s failed: %s %s",
+			address, funder.Address(), result.Status, result.RawError)
+	}
 }
 
 func truncate(s string, n int) string {
@@ -498,8 +724,14 @@ func contractErrorCodes(t *testing.T, diagnosticsXDR []string) []uint32 {
 // hostErrorDetail is one error diagnostic the host emitted: the error value
 // from the topics, the message string, and any numeric arguments that came
 // with it.
+//
+// ErrorCode is the ScErrorCode alongside ErrorType (for example Auth /
+// InvalidInput for "signature has expired", and Auth / ExistingValue for a
+// reused nonce). ContractCode is set only when ErrorType is Contract.
 type hostErrorDetail struct {
 	ErrorType    int32
+	ErrorCode    int32
+	HasErrorCode bool
 	ContractCode uint32
 	HasCode      bool
 	Message      string
@@ -563,6 +795,10 @@ func hostErrorDetails(t *testing.T, diagnosticsXDR []string) []hostErrorDetail {
 			if topic.Type == xdr.ScValTypeScvError && topic.Error != nil {
 				sawError = true
 				detail.ErrorType = int32(topic.Error.Type)
+				if topic.Error.Code != nil {
+					detail.ErrorCode = int32(*topic.Error.Code)
+					detail.HasErrorCode = true
+				}
 				if topic.Error.ContractCode != nil {
 					detail.ContractCode = uint32(*topic.Error.ContractCode)
 					detail.HasCode = true

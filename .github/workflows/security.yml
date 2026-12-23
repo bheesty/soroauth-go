@@ -1,0 +1,454 @@
+# Pull-request security, dependency, documentation and scanning checks.
+#
+# The branch ruleset requires one job from this workflow: supply chain scan.
+# The remaining jobs are advisory checks that used to live in separate
+# pull-request workflows. They run here so a contributor sees two pull-request
+# workflows (ci and security) rather than one row per workflow file, while a
+# job that is skipped still reports a visible row.
+name: security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  # CodeQL and the advisory scans also run on a schedule so a newly-published
+  # query or advisory can surface in code that has not changed. Dependency
+  # review is pull-request only and skips on the other events.
+  schedule:
+    - cron: '0 8 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  # Every pull request, with no paths filter. A paths-filtered workflow
+  # produces no check row at all when it does not match, so a filtered scan
+  # would be silently absent from exactly the pull request that needed it —
+  # the failure mode that let a red spellcheck and an unexecuted adapter job
+  # reach main. This one always runs.
+  #
+  # It needs no secrets and no write permission, so it is safe on a fork pull
+  # request, and the scan reads the diff rather than executing anything from
+  # it.
+  supply-chain:
+    name: supply chain scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # The scan diffs against the merge base, so it needs both sides.
+          fetch-depth: 0
+
+      - name: resolve the base revision
+        id: base
+        env:
+          # From the event payload, never interpolated into the shell: a branch
+          # name is attacker-controlled on a fork pull request.
+          BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ -n "${BASE_REF:-}" ] && git cat-file -e "$BASE_REF" 2>/dev/null; then
+            echo "sha=$BASE_REF" >> "$GITHUB_OUTPUT"
+          else
+            git fetch -q origin main
+            echo "sha=$(git rev-parse origin/main)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: scan the changed files
+        id: scan
+        run: ./scripts/supply-chain-scan.sh --sarif supply-chain-scan.sarif "${{ steps.base.outputs.sha }}" "$GITHUB_SHA"
+
+      - name: upload SARIF to code scanning
+        id: upload_sarif
+        if: always() && hashFiles('supply-chain-scan.sarif') != ''
+        uses: github/codeql-action/upload-sarif@6f2ac81f5cd81fe351a197ba0b00d91d03cd2aee # v4
+        with:
+          sarif_file: supply-chain-scan.sarif
+          category: /supply-chain
+
+      - name: report SARIF upload failure
+        if: failure() && steps.upload_sarif.outcome == 'failure'
+        run: |
+          {
+            echo "## Supply chain SARIF upload failed"
+            echo
+            echo "The scan ran, but uploading its SARIF to code scanning failed."
+            echo "Check the upload step logs and repository code scanning permissions."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: explain a failure in the job summary
+        if: failure() && steps.scan.outcome == 'failure'
+        run: |
+          {
+            echo "## Supply chain scan found blocking issues"
+            echo
+            echo "The scan reports a pattern with no legitimate use in this repository."
+            echo "Read the step log above: each finding names the file, the line and what matched."
+            echo "SARIF results are also uploaded to code scanning when upload succeeds."
+            echo
+            echo "Run it locally against your branch:"
+            echo
+            echo '```sh'
+            echo './scripts/supply-chain-scan.sh --sarif supply-chain-scan.sarif origin/main HEAD'
+            echo '```'
+            echo
+            echo "A finding is not automatically malicious — but it has to be explained"
+            echo "in the pull request before the change can merge."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Advisory workflows run on push to main, not on pull requests, so a failure
+  # in one is discovered after a merge and then stays invisible: nothing on a
+  # later pull request mentions it. ci-packaging was red from the commit that
+  # introduced it and nobody saw it for four merges; spellcheck was red across
+  # three; four workflows were red when the Go floor moved.
+  #
+  # This reports main's current state on every pull request, so inherited
+  # breakage is visible at the one moment someone is looking. It warns and
+  # always succeeds: see the note at the end of the step for why failing was
+  # the wrong call.
+  main-health:
+    name: main health
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: report any workflow currently failing on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          red=0
+          {
+            echo "## main health"
+            echo
+            echo "| workflow | latest run on main | commit |"
+            echo "| --- | --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for f in .github/workflows/*.yml; do
+            n="$(basename "$f")"
+            r="$(gh run list --repo "$GITHUB_REPOSITORY" --branch main --workflow "$n" \
+                   --limit 1 --json status,conclusion,headSha \
+                   -q '.[]|"\(.status)|\(.conclusion)|\(.headSha[0:7])"' 2>/dev/null || true)"
+            [ -z "$r" ] && continue
+            st="${r%%|*}"; rest="${r#*|}"; concl="${rest%%|*}"; sha="${rest##*|}"
+            [ "$st" != "completed" ] && concl="$st"
+            case "$concl" in
+              failure|timed_out|startup_failure)
+                echo "| \`$n\` | **$concl** | \`$sha\` |" >> "$GITHUB_STEP_SUMMARY"
+                echo "::warning title=main is red::$n is $concl on main at $sha"
+                red=$((red+1));;
+            esac
+          done
+          if [ "$red" -eq 0 ]; then
+            echo "| — | all green | — |" >> "$GITHUB_STEP_SUMMARY"
+            echo "every workflow is green on main"
+          else
+            {
+              echo
+              echo "$red workflow(s) are failing on \`main\` **before this pull request**."
+              echo "Merging onto a red main is how a failure survives for weeks unnoticed."
+              echo "If this pull request is the fix, say so in the description."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "$red workflow(s) failing on main"
+          fi
+          # Deliberately exits 0 even when main is red. The job reports; it
+          # does not judge this pull request, which has not caused and cannot
+          # fix the breakage. Failing here put a red X on every open pull
+          # request simultaneously, which is how a signal becomes noise people
+          # click past -- and it was self-sustaining, because this job's own
+          # failure made security.yml one of the red workflows it reports.
+          # The annotations and the job summary above are the signal.
+
+  # The Go query suite. `init` installs the CodeQL database and the Go
+  # extractor, `go build` feeds it the packages, and `analyze` uploads the
+  # SARIF results to GitHub code scanning. Findings are triaged in
+  # docs/security-analysis.md: fixed, or dismissed there with a written reason.
+  codeql:
+    name: codeql
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      # Required to upload the SARIF results to GitHub code scanning.
+      security-events: write
+      # Required for the action to read workflow run metadata on a re-run.
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          check-latest: true
+      - name: record tool versions
+        run: bash .github/scripts/record-tool-versions.sh go .
+
+      - name: initialize CodeQL
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          languages: go
+          # The security-and-quality suite for Go, rather than the narrower
+          # default, so maintainability findings the analyzer is confident
+          # about are reported and triaged alongside the security ones.
+          queries: security-and-quality
+
+      # CodeQL for a compiled language needs the code built. `go build ./...`
+      # is enough for the extractor; the js/wasm package is build-tagged and
+      # not part of a host build.
+      - name: build
+        run: go build ./...
+
+      - name: analyze
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          category: /language:go
+
+  # Blocks a pull request that introduces a dependency with a known advisory.
+  # `fail-on-severity: high` is the floor the branch ruleset cares about; the
+  # action posts the diff summary on the pull request so a reviewer sees what
+  # changed, not only that it failed.
+  #
+  # This job only runs if the repository has Dependency Graph enabled. It uses
+  # a pre-check via the GitHub API to detect support and skips gracefully if
+  # unavailable, so the check run shows "success" rather than a misleading
+  # "failure" on repos without GHAS/Dependency Graph.
+  dependency-review:
+    name: dependency review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      # Required to post the dependency-diff summary on the pull request.
+      pull-requests: write
+    steps:
+      - name: Check Dependency Graph support
+        id: dep-graph-check
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { data: repo } = await github.rest.repos.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo
+            });
+            // Dependency Graph is part of security_and_analysis
+            const hasDepGraph = repo.security_and_analysis?.dependency_graph?.status === 'enabled';
+            return hasDepGraph;
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Run dependency review
+        if: steps.dep-graph-check.outputs.result == 'true'
+        uses: actions/dependency-review-action@cc4f6536e38d1126c5e3b0683d469a14f23bfea4 # v3
+        with:
+          fail-on-severity: high
+          comment-summary-in-pr: on-failure
+
+      - name: Skip dependency review (not supported)
+        if: steps.dep-graph-check.outputs.result != 'true'
+        run: |
+          echo "Dependency Graph not enabled on this repository; skipping dependency review."
+          echo "To enable: Settings → Security & analysis → Dependency graph"
+
+  spellcheck:
+    name: cspell markdown
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: record tool versions
+        run: bash .github/scripts/record-tool-versions.sh node package-lock.json
+      - name: install cspell
+        run: npm ci
+      - name: run spellcheck
+        run: npx cspell --config cspell.json './**/*.md'
+      - name: suggest dictionary additions
+        if: failure()
+        run: |
+          echo "## Spellcheck failed" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Unknown words were found. If they are legitimate project terms," >> "$GITHUB_STEP_SUMMARY"
+          echo "add them to \`.cspell-words.txt\` (one per line) and commit the change." >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Run locally to see the full list:" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`\`\`sh" >> "$GITHUB_STEP_SUMMARY"
+          echo "npx cspell --config cspell.json './**/*.md'" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`\`\`" >> "$GITHUB_STEP_SUMMARY"
+
+  links-internal:
+    name: internal links resolve
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          check-latest: true
+      - name: record tool versions
+        run: bash .github/scripts/record-tool-versions.sh go .
+      - name: build and verify documentation site
+        run: go run ./scripts/docsite --out _site
+      - name: check internal links
+        uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2
+        with:
+          fail: true
+          args: --offline --include-fragments --no-progress --verbose './**/*.md' '_site/**/*.html'
+
+  links-external:
+    name: external links resolve (reported)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: check all links
+        uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2
+        with:
+          fail: false
+          output: lychee-external.md
+          args: --no-progress --verbose './**/*.md'
+      - name: publish the report to the run summary
+        run: |
+          echo '## External link report' >> "$GITHUB_STEP_SUMMARY"
+          echo >> "$GITHUB_STEP_SUMMARY"
+          if [ -s lychee-external.md ]; then
+            cat lychee-external.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'lychee wrote no report file.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: print the report to the log
+        if: always()
+        run: cat lychee-external.md
+
+  advisory-scan:
+    name: Scan dependencies for vulnerabilities
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - name: Install Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+      - name: Install osv-scanner
+        run: |
+          set -euo pipefail
+          OSV_SCANNER_VERSION=v2.7.1
+          ARCH=amd64
+          curl -sSLf "https://github.com/google/osv-scanner/releases/download/${OSV_SCANNER_VERSION}/osv-scanner_linux_${ARCH}" -o /tmp/osv-scanner
+          chmod +x /tmp/osv-scanner
+          sudo mv /tmp/osv-scanner /usr/local/bin/osv-scanner
+          osv-scanner --version
+      - name: Scan every lockfile in the repository
+        id: osv
+        env:
+          GOTOOLCHAIN: auto
+        run: |
+          set -uo pipefail
+          set +e
+          osv-scanner scan source -r . \
+            --format json \
+            --output-file /tmp/osv.json
+          rc=$?
+          echo "exit-code=$rc" >> "$GITHUB_OUTPUT"
+          if [ "$rc" != "0" ] && [ "$rc" != "1" ]; then
+            echo "::error ::osv-scanner could not run (exit $rc). This is a scanner fault, not a finding."
+            exit "$rc"
+          fi
+          if [ ! -f /tmp/osv.json ]; then
+            echo "::error ::osv-scanner wrote no report. Refusing to report a clean scan."
+            exit 1
+          fi
+          exit 0
+      - name: Report findings and fail on issues
+        run: python3 .github/scripts/advisory_scan_report.py /tmp/osv.json
+      - name: Upload advisory scan results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: advisory-scan-results
+          path: /tmp/advisory-scan-results.json
+          retention-days: 30
+      - name: Explain the failure
+        if: failure()
+        run: |
+          echo "::error ::Advisory scanning failed. The scan step's own message says whether osv-scanner found vulnerabilities (exit 1) or could not run (any other exit)."
+
+  secret-scan:
+    name: Scan for committed secrets
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - name: Install gitleaks
+        run: |
+          set -euo pipefail
+          GITLEAKS_VERSION=v8.30.1
+          curl -sSLf "https://github.com/gitleaks/gitleaks/releases/download/${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION#v}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          sudo mv /tmp/gitleaks /usr/local/bin/gitleaks
+          gitleaks --version
+      - name: Generate allowlist for deterministic test keys
+        run: python3 .github/scripts/secret_scan_allowlist.py
+      - name: Verify gitleaks allowlist detects seeds and allows public addresses
+        run: python3 -m unittest discover -v -s .github/scripts -p 'test_secret_scan_allowlist.py'
+      - name: Run gitleaks full history scan
+        id: gitleaks
+        run: |
+          set -uo pipefail
+          gitleaks git . \
+            --config /tmp/gitleaks.toml \
+            --verbose \
+            --report-format sarif \
+            --report-path /tmp/sarif-results.json
+          rc=$?
+          echo "exit-code=$rc" >> "$GITHUB_OUTPUT"
+          if [ -f /tmp/sarif-results.json ]; then
+            echo "report=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "report=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ "$rc" = "0" ]; then
+            echo "gitleaks found no leaks"
+            exit 0
+          fi
+          if [ -f /tmp/sarif-results.json ]; then
+            echo "::error ::Secret scanning found committed credentials -- the SARIF report names the commit and file"
+          else
+            echo "::error ::Secret scanning could not run: gitleaks exited $rc without writing a report. This is a scanner or config fault, not a finding."
+          fi
+          exit "$rc"
+      - name: Upload SARIF results
+        if: always() && steps.gitleaks.outputs.report == 'true'
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          sarif_file: /tmp/sarif-results.json
+      - name: Check for non-allowlisted secrets
+        if: steps.gitleaks.outputs.report == 'true'
+        run: python3 .github/scripts/check_secret_scan.py

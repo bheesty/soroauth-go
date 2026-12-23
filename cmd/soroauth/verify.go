@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -9,12 +10,14 @@ import (
 	"github.com/stellar/go-stellar-sdk/xdr"
 
 	"github.com/soroauth/soroauth-go"
+	"github.com/soroauth/soroauth-go/internal/actionpolicy"
 )
 
 const verifyUsage = `soroauth verify — check an entry's signatures without submitting it.
 
 usage:
-  soroauth verify --entry <base64> --network <name|passphrase> [--valid-until <ledger>] [--allow-unsigned] [--json]
+  soroauth verify --entry <base64> --network <name|passphrase> [--valid-until <ledger>] [--fail-on <conditions>] [--allow-unsigned] [--allow-cannot-check] [--json]
+  soroauth verify --entries <file|-> --network <name|passphrase> [--valid-until <ledger>] [--fail-on <conditions>] [--allow-unsigned] [--allow-cannot-check] [--json]
 
 Verification answers one question: do the signatures already on this entry
 verify over the payload the entry itself commits to? The payload is rebuilt
@@ -37,13 +40,24 @@ signature that does not verify), or cannot_check. Under CAP-71-01 a delegates
 entry may legitimately leave its top-level node Void, so an unsigned node is
 reported rather than treated as a failure; pass --allow-unsigned to accept it.
 
-The exit code is 4 when any node is invalid or cannot_check, when any node is
-unsigned and --allow-unsigned was not given, or when --valid-until disagrees
-with the expiration the entry carries. It is 0 only when every node verified.
+By default, any non-verified node fails with exit code 4. --fail-on selects
+which verdicts fail: any (default), invalid, unsigned, cannot-check, unknown,
+or verified. Unknown verdicts always fail closed. cannot-check also fails
+unless --allow-cannot-check is given; --allow-unsigned accepts unsigned nodes.
+An expiration assertion mismatch still fails regardless of --fail-on.
 
 --entry accepts either an authorization entry or a whole transaction envelope;
 an envelope is verified entry by entry, each with the operation and entry index
 it came from. A fee-bump envelope is read through to its inner transaction.
+
+--entries verifies many entries: one base64 authorization entry per line from
+the named file ("-" for stdin), blank lines skipped. An envelope is not a batch
+line; select its entries first. Each input is reported with its 1-based
+position: an "entry N:" header and the same report as a single entry without
+--json, or one array element per input with it —
+{"entry": N, "result": {...}} on success, {"entry": N, "error": "..."} on
+failure. A line that fails to decode or verify does not stop the run; the exit
+code is the first failure's.
 
 --valid-until, when given, is an assertion rather than an input: the payload is
 always rebuilt from the entry's own stored expiration, and a disagreement is an
@@ -56,6 +70,16 @@ entry_index for an envelope; a usage or decode error is a JSON object with an
 "error" field on stdout, as in the other subcommands.
 
 Nothing is signed and no key is involved.
+
+What a green result does and does not guarantee — custom accounts, expiration,
+nonce consumption — is stated in docs/verification-limits.md in the source
+repository.
+
+--network accepts testnet, futurenet, public, rpc (fetch from RPC endpoint),
+or a literal network passphrase. When rpc is given, the passphrase is fetched
+from the configured RPC endpoint (--rpc-url or $SOROAUTH_RPC_URL) and printed
+so the caller sees which network they are verifying against. A fetch failure is
+an error, never a fall-through to a default network.
 `
 
 // verifyNodeOutput is one credential node's verdict in the JSON report.
@@ -98,28 +122,46 @@ func newVerifyEntryOutput(report soroauth.VerificationReport) verifyEntryOutput 
 	return out
 }
 
+// String renders the verification output for a terminal, using the library's
+// VerificationReport.String() format. This ensures consistency between
+// programmatic and CLI output.
+func (v verifyEntryOutput) String() string {
+	// Reconstruct a VerificationReport to use its String method
+	report := soroauth.VerificationReport{
+		CredentialType:   v.CredentialType,
+		AddressBound:     v.AddressBound,
+		Address:          v.Address,
+		ValidUntilLedger: v.ValidUntilLedger,
+		Note:             v.Note,
+		Nodes:            make([]soroauth.NodeVerdict, 0, len(v.Nodes)),
+	}
+	for _, node := range v.Nodes {
+		report.Nodes = append(report.Nodes, soroauth.NodeVerdict{
+			Address: node.Address,
+			Verdict: soroauth.VerifyVerdict(node.Verdict),
+			Reason:  node.Reason,
+		})
+	}
+	return report.String()
+}
+
 // verifyFailed reports whether a report has a node that is not a pass.
 //
 // It is the fail-closed reading of the report: cannot_check is a failure
 // because the command cannot say the entry is good, and unsigned is a failure
 // unless the operator has said their policy accepts it (--allow-unsigned).
-func verifyFailed(report soroauth.VerificationReport, allowUnsigned bool) bool {
+func verifyFailedWithPolicy(report soroauth.VerificationReport, policy actionpolicy.Policy) bool {
 	for _, node := range report.Nodes {
-		switch node.Verdict {
-		case soroauth.VerdictVerified:
-		case soroauth.VerdictUnsigned:
-			if !allowUnsigned {
-				return true
-			}
-		default:
+		if policy.Fails(string(node.Verdict)) {
 			return true
 		}
 	}
 	return false
 }
 
-func runVerify(args []string, stdout, stderr io.Writer) error {
+func runVerify(args []string, stdout, stderr io.Writer, getenv func(string) string, stdin io.Reader) error {
 	flags := flag.NewFlagSet("verify", flag.ContinueOnError)
+	registerVerbosityFlags(flags)
 	flags.SetOutput(stderr)
 	flags.Usage = func() {
 		fmt.Fprint(stderr, verifyUsage)
@@ -127,23 +169,57 @@ func runVerify(args []string, stdout, stderr io.Writer) error {
 		flags.PrintDefaults()
 	}
 
+	configFlag := flags.String("config", "", "path to CLI configuration file (default $SOROAUTH_CONFIG or ~/.config/soroauth/config.json)")
 	entryFlag := flags.String("entry", "", "the authorization entry or transaction envelope, as base64 XDR")
-	networkFlag := flags.String("network", "", "testnet, public, or a literal network passphrase")
+	entriesFlag := flags.String("entries", "", "a file of entries to verify, one base64 entry per line, or - for stdin")
+	networkFlag := flags.String("network", "", "testnet, futurenet, public, or a literal network passphrase")
 	validUntil := flags.Uint("valid-until", 0, "assert the expiration the entry carries (optional)")
 	allowUnsigned := flags.Bool("allow-unsigned", false, "accept unsigned nodes (a Void top-level node of a delegates entry is legitimate under CAP-71-01)")
+	allowCannotCheck := flags.Bool("allow-cannot-check", false, "accept nodes whose custom-account signature cannot be checked offline")
+	failOn := flags.String("fail-on", "any", "comma-separated verdicts that fail: any, invalid, unsigned, cannot-check, unknown, verified")
 	jsonFlag := flags.Bool("json", false, "output as JSON")
 
 	if err := flags.Parse(args); err != nil {
-		return newErrorf(ExitUsageError, "%w", err)
+		return writeJSONError(stdout, *jsonFlag, newErrorf(ExitUsageError, "%w", err))
+	}
+	policy, err := actionpolicy.Parse(*failOn, *allowUnsigned, *allowCannotCheck)
+	if err != nil {
+		return writeJSONError(stdout, *jsonFlag, newErrorf(ExitUsageError, "%w", err))
 	}
 
-	input, err := decodeEntryOrEnvelope(*entryFlag)
+	set := visitedFlags(flags)
+	cfg, err := loadConfig(*configFlag, getenv)
 	if err != nil {
 		return writeJSONError(stdout, *jsonFlag, err)
 	}
-	passphrase, err := resolveNetwork(*networkFlag)
+	jsonMode, err := resolveJSONMode(set, *jsonFlag, getenv, cfg)
 	if err != nil {
 		return writeJSONError(stdout, *jsonFlag, err)
+	}
+	resolvedNet := resolveNetworkValue(set, *networkFlag, getenv, cfg).Value
+
+	if *entryFlag != "" && *entriesFlag != "" {
+		return writeJSONError(stdout, jsonMode,
+			newErrorf(ExitUsageError, "--entry and --entries are mutually exclusive"))
+	}
+	if *entriesFlag != "" {
+		return runVerifyBatch(stdout, stderr, *entriesFlag, stdin,
+			resolvedNet, *validUntil, policy, jsonMode, getenv, cfg, set)
+	}
+	if *entryFlag == "" {
+		return writeJSONError(stdout, jsonMode,
+			newErrorf(ExitUsageError, "--entry or --entries is required"))
+	}
+
+	input, err := decodeEntryOrEnvelopeFrom(*entryFlag, stdin)
+	if err != nil {
+		return writeJSONError(stdout, jsonMode, err)
+	}
+	// Resolve the network passphrase, which may fetch from an RPC endpoint if "rpc" is given.
+	resolvedRPC := resolveRPCURLValue(set, "", getenv, cfg, "").Value
+	passphrase, err := resolveNetwork(context.Background(), resolvedNet, resolvedRPC, stderr, getenv, fetchNetworkPassphrase)
+	if err != nil {
+		return writeJSONError(stdout, jsonMode, err)
 	}
 
 	// Gather the entries to verify, with their position when they came from
@@ -160,7 +236,7 @@ func runVerify(args []string, stdout, stderr io.Writer) error {
 	if input.IsEnvelope {
 		entries, err := soroauth.EnvelopeEntries(input.Envelope)
 		if err != nil {
-			return writeJSONError(stdout, *jsonFlag, newErrorf(ExitGeneralError, "%w", err))
+			return writeJSONError(stdout, jsonMode, newErrorf(ExitGeneralError, "%w", err))
 		}
 		for _, e := range entries {
 			locatedEntries = append(locatedEntries, located{entry: e.Entry, operationIndex: e.OperationIndex, entryIndex: e.EntryIndex})
@@ -174,10 +250,10 @@ func runVerify(args []string, stdout, stderr io.Writer) error {
 	for _, item := range locatedEntries {
 		report, err := soroauth.VerifyEntry(item.entry, passphrase)
 		if err != nil {
-			return writeJSONError(stdout, *jsonFlag, newErrorf(ExitVerificationFailed, "%w", err))
+			return writeJSONError(stdout, jsonMode, newErrorf(ExitVerificationFailed, "%w", err))
 		}
 		if *validUntil != 0 && report.ValidUntilLedger != uint32(*validUntil) {
-			return writeJSONError(stdout, *jsonFlag, newErrorf(ExitVerificationFailed,
+			return writeJSONError(stdout, jsonMode, newErrorf(ExitVerificationFailed,
 				"entry carries expiration %d, but --valid-until says %d", report.ValidUntilLedger, uint32(*validUntil)))
 		}
 
@@ -186,13 +262,29 @@ func runVerify(args []string, stdout, stderr io.Writer) error {
 			out.OperationIndex = item.operationIndex + 1
 			out.EntryIndex = item.entryIndex + 1
 		}
+		if flagVerbose(flags) {
+			where := "entry"
+			if input.IsEnvelope {
+				where = fmt.Sprintf("operation %d entry %d", out.OperationIndex, out.EntryIndex)
+			}
+			if len(report.Nodes) == 0 {
+				fmt.Fprintf(stderr, "soroauth: verify: %s: %s, no credential node to check\n", where, report.CredentialType)
+			}
+			for _, node := range report.Nodes {
+				fmt.Fprintf(stderr, "soroauth: verify: %s: node %s: %s", where, node.Address, node.Verdict)
+				if node.Reason != "" {
+					fmt.Fprintf(stderr, " (%s)", node.Reason)
+				}
+				fmt.Fprintln(stderr)
+			}
+		}
 		outputs = append(outputs, out)
-		if verifyFailed(report, *allowUnsigned) {
+		if verifyFailedWithPolicy(report, policy) {
 			failed = true
 		}
 	}
 
-	if *jsonFlag {
+	if jsonMode {
 		enc := json.NewEncoder(stdout)
 		enc.SetEscapeHTML(false)
 		if input.IsEnvelope {
@@ -203,13 +295,72 @@ func runVerify(args []string, stdout, stderr io.Writer) error {
 			return newErrorf(ExitGeneralError, "encoding the report: %w", err)
 		}
 	} else {
-		writeVerifyText(stdout, outputs, input.IsEnvelope)
+		for _, out := range outputs {
+			fmt.Fprint(stdout, out.String())
+		}
 	}
 
 	if failed {
 		return newErrorf(ExitVerificationFailed, "one or more credential nodes did not verify")
 	}
 	return nil
+}
+
+// runVerifyBatch applies verify to every input in the file, with the same
+// per-entry handling the usage text describes: every input is attempted, each
+// outcome carries its position, and the exit code is the FIRST failure's.
+func runVerifyBatch(stdout, stderr io.Writer, entriesFlag string, stdin io.Reader, networkFlag string, validUntil uint, policy actionpolicy.Policy, jsonFlag bool, getenv func(string) string, cfg loadedConfig, set map[string]bool) error {
+	resolvedRPC := resolveRPCURLValue(set, "", getenv, cfg, "").Value
+	passphrase, err := resolveNetwork(context.Background(), networkFlag, resolvedRPC, stderr, getenv, fetchNetworkPassphrase)
+	if err != nil {
+		return writeJSONError(stdout, jsonFlag, err)
+	}
+
+	inputs, err := readBatchEntries("--entries", entriesFlag, stdin)
+	if err != nil {
+		return writeJSONError(stdout, jsonFlag, err)
+	}
+	if len(inputs) == 0 {
+		return writeJSONError(stdout, jsonFlag, emptyBatchError("--entries", entriesFlag))
+	}
+
+	run := newBatchRun(len(inputs))
+	for _, in := range inputs {
+		if in.Err != nil {
+			run.fail(in.Index, in.Err)
+			reportBatchFailure(stderr, jsonFlag, in.Index, in.Err)
+			continue
+		}
+
+		report, err := soroauth.VerifyEntry(in.Entry, passphrase)
+		if err != nil {
+			failure := newErrorf(ExitVerificationFailed, "%w", err)
+			run.fail(in.Index, failure)
+			reportBatchFailure(stderr, jsonFlag, in.Index, failure)
+			continue
+		}
+		if validUntil != 0 && report.ValidUntilLedger != uint32(validUntil) {
+			failure := newErrorf(ExitVerificationFailed,
+				"entry carries expiration %d, but --valid-until says %d", report.ValidUntilLedger, uint32(validUntil))
+			run.fail(in.Index, failure)
+			reportBatchFailure(stderr, jsonFlag, in.Index, failure)
+			continue
+		}
+
+		out := newVerifyEntryOutput(report)
+		// A verdict that is not a pass still has a report worth printing,
+		// so it stays a result and only the exit code records the failure.
+		if verifyFailedWithPolicy(report, policy) {
+			run.recordFailure(newErrorf(ExitVerificationFailed, "one or more credential nodes did not verify"))
+		}
+		run.result(in.Index, out)
+		if !jsonFlag {
+			fmt.Fprintf(stdout, "entry %d:\n", in.Index)
+			fmt.Fprint(stdout, out.String())
+		}
+	}
+
+	return run.finish(stdout, jsonFlag)
 }
 
 // writeVerifyText renders the reports for a human, one line per node.

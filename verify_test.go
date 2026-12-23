@@ -5,9 +5,10 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
-	"errors"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stellar/go-stellar-sdk/keypair"
 	"github.com/stellar/go-stellar-sdk/network"
@@ -86,9 +87,19 @@ func TestVerifyEntryGoldenVectors(t *testing.T) {
 				t.Fatalf("VerifyEntry: %v", err)
 			}
 
-			if report.ValidUntilLedger != v.ValidUntilLedger {
+			// The engine must rebuild the payload over the expiration the
+			// entry itself carries, so the expectation is read off the entry
+			// rather than guessed from the vector's metadata. A vector's
+			// recorded valid_until_ledger is not it: an unsigned vector never
+			// had one written, while a wrapped delegates entry carries one
+			// even with no signing step.
+			info, err := Inspect(signed)
+			if err != nil {
+				t.Fatalf("Inspect: %v", err)
+			}
+			if report.ValidUntilLedger != info.ValidUntilLedger {
 				t.Errorf("rebuilt over expiration %d, want the entry's stored %d",
-					report.ValidUntilLedger, v.ValidUntilLedger)
+					report.ValidUntilLedger, info.ValidUntilLedger)
 			}
 			if len(report.Nodes) == 0 {
 				t.Fatal("entry reported no credential nodes")
@@ -102,7 +113,15 @@ func TestVerifyEntryGoldenVectors(t *testing.T) {
 			wantVerified := signedAddresses(t, v)
 			for i, node := range report.Nodes {
 				want := VerdictUnsigned
-				if wantVerified[node.Address] {
+				switch {
+				case strings.HasPrefix(node.Address, "C"):
+					// A C… node names a contract. Only that contract's
+					// __check_auth decides whether its signature is valid, so
+					// the engine cannot check it offline whatever is stored,
+					// and cannot_check is the correct verdict rather than a
+					// failure to verify.
+					want = VerdictCannotCheck
+				case wantVerified[node.Address]:
 					want = VerdictVerified
 				}
 				if node.Verdict != want {
@@ -111,21 +130,40 @@ func TestVerifyEntryGoldenVectors(t *testing.T) {
 				}
 			}
 
-			// The report must never call a golden vector invalid or
-			// cannot-check: every vector's nodes are classic account signatures.
+			// The report must never call a golden vector invalid: a vector is
+			// the reference, so a signature it records has to verify.
+			//
+			// cannot_check is refused for a classic G… account, whose
+			// signature the engine can always check, but allowed for a C…
+			// contract, where by design only __check_auth can.
 			for i, node := range report.Nodes {
-				if node.Verdict == VerdictInvalid || node.Verdict == VerdictCannotCheck {
-					t.Errorf("node %d (%s) verdict %q (%s); a golden vector must never be %q or %q",
-						i, node.Address, node.Verdict, node.Reason, VerdictInvalid, VerdictCannotCheck)
+				if node.Verdict == VerdictInvalid {
+					t.Errorf("node %d (%s) verdict %q (%s); a golden vector must never be %q",
+						i, node.Address, node.Verdict, node.Reason, VerdictInvalid)
+				}
+				if node.Verdict == VerdictCannotCheck && !strings.HasPrefix(node.Address, "C") {
+					t.Errorf("node %d (%s) verdict %q (%s); only a C… contract node may be %q",
+						i, node.Address, node.Verdict, node.Reason, VerdictCannotCheck)
 				}
 			}
 
-			// A delegates vector's top-level node is Void (CAP-71-01), so it
-			// must never read as verified.
+			// CAP-71-01 permits a Void top-level signature for an account that
+			// authenticates purely through its delegates, but it does not
+			// require one: WithDelegates takes the account's own signature as
+			// topSignature, and a top-level address that is also a delegate is
+			// signed by the same AuthorizeEntry call. So the expectation is
+			// read off the entry rather than assumed: a Void or placeholder
+			// top-level signature must read as unsigned, and a real one must
+			// not read as unsigned.
 			if entry.Credentials.Type == xdr.SorobanCredentialsTypeSorobanCredentialsAddressWithDelegates {
-				if report.Nodes[0].Verdict != VerdictUnsigned {
-					t.Errorf("delegates vector top-level node verdict %q, want %q (its signature is Void)",
+				topVoid := !isSigned(signed.Credentials.MustAddressWithDelegates().AddressCredentials.Signature)
+				switch {
+				case topVoid && report.Nodes[0].Verdict != VerdictUnsigned:
+					t.Errorf("delegates vector top-level node verdict %q, want %q (its signature is a Void placeholder)",
 						report.Nodes[0].Verdict, VerdictUnsigned)
+				case !topVoid && report.Nodes[0].Verdict == VerdictUnsigned:
+					t.Errorf("delegates vector top-level node verdict %q, but its signature is not a placeholder",
+						report.Nodes[0].Verdict)
 				}
 				if len(report.Nodes) < 2 {
 					t.Fatalf("delegates vector reported %d nodes, want at least a top-level and a delegate", len(report.Nodes))
@@ -389,6 +427,57 @@ func TestVerifyEntryCannotCheckAContractNode(t *testing.T) {
 	}
 }
 
+// TestVerifyEntryCannotCheckAnUnsignedContractNode pins the precedence the
+// contract-address rule has over the placeholder rule: a C… node is
+// cannot_check whatever its signature, including the Void and empty-vector
+// placeholders that would be "unsigned" on an account node. The docs list a
+// contract node under cannot_check and a placeholder under unsigned; this is
+// the case where both descriptions fit and the contract one wins, because a
+// placeholder handed to __check_auth may itself be meaningful.
+func TestVerifyEntryCannotCheckAnUnsignedContractNode(t *testing.T) {
+	contractAddress, err := ParseAddress(testContractAddress(t, "verify-unsigned-contract-address"))
+	if err != nil {
+		t.Fatalf("ParseAddress: %v", err)
+	}
+
+	tests := []struct {
+		name      string
+		signature xdr.ScVal
+	}{
+		{name: "void", signature: xdr.ScVal{Type: xdr.ScValTypeScvVoid}},
+		{name: "empty vector", signature: scVec()},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			credentials := xdr.SorobanAddressCredentials{
+				Address:                   contractAddress,
+				Nonce:                     12,
+				SignatureExpirationLedger: 0,
+				Signature:                 tt.signature,
+			}
+			entry := xdr.SorobanAuthorizationEntry{
+				Credentials:    xdr.SorobanCredentials{Type: xdr.SorobanCredentialsTypeSorobanCredentialsAddressV2, AddressV2: &credentials},
+				RootInvocation: testInvocation(t),
+			}
+
+			report, err := VerifyEntry(entry, network.TestNetworkPassphrase)
+			if err != nil {
+				t.Fatalf("VerifyEntry: %v", err)
+			}
+			if len(report.Nodes) != 1 {
+				t.Fatalf("got %d nodes, want 1", len(report.Nodes))
+			}
+			if report.Nodes[0].Verdict != VerdictCannotCheck {
+				t.Errorf("verdict = %q (%s), want %q", report.Nodes[0].Verdict, report.Nodes[0].Reason, VerdictCannotCheck)
+			}
+			if report.HasUnsignedNodes() {
+				t.Error("a contract node was reported unsigned; it must be cannot_check")
+			}
+		})
+	}
+}
+
 // TestVerifyEntryNestedDelegateTree signs a top-level node plus a delegate that
 // itself has a nested delegate, and checks that every node is reached.
 func TestVerifyEntryNestedDelegateTree(t *testing.T) {
@@ -463,7 +552,7 @@ func TestVerifyEntryUnsupportedArm(t *testing.T) {
 	}
 
 	_, err := VerifyEntry(entry, network.TestNetworkPassphrase)
-	if !errors.Is(err, ErrUnsupportedCredentials) {
+	if !sentinelIs(err, ErrUnsupportedCredentials) {
 		t.Fatalf("err = %v, want ErrUnsupportedCredentials", err)
 	}
 }
@@ -505,6 +594,32 @@ func TestVerifyEntryDoesNotMutateInput(t *testing.T) {
 	}
 }
 
+// TestVerifyEntryContextHonoursContextCancellation proves VerifyEntryContext
+// checks ctx.Err() before doing work and fails closed with context.Canceled.
+func TestVerifyEntryContextHonoursContextCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	entry := entryForArm(t, xdr.SorobanCredentialsTypeSorobanCredentialsAddressV2, 1)
+	_, err := VerifyEntryContext(ctx, entry, network.TestNetworkPassphrase)
+	if !sentinelIs(err, context.Canceled) {
+		t.Errorf("error %v does not match context.Canceled", err)
+	}
+}
+
+// TestVerifyEntryContextHonoursContextDeadline proves VerifyEntryContext also
+// fails closed on a deadline-exceeded context.
+func TestVerifyEntryContextHonoursContextDeadline(t *testing.T) {
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+
+	entry := entryForArm(t, xdr.SorobanCredentialsTypeSorobanCredentialsAddressV2, 1)
+	_, err := VerifyEntryContext(ctx, entry, network.TestNetworkPassphrase)
+	if !sentinelIs(err, context.DeadlineExceeded) {
+		t.Errorf("error %v does not match context.DeadlineExceeded", err)
+	}
+}
+
 // scMapVal and scI64 are small ScVal constructors the custom-shape table needs;
 // the accountSignature builder in signer.go covers the shape these are not.
 func scMapVal() xdr.ScVal {
@@ -516,4 +631,286 @@ func scMapVal() xdr.ScVal {
 func scI64(v int64) xdr.ScVal {
 	value := xdr.Int64(v)
 	return xdr.ScVal{Type: xdr.ScValTypeScvI64, I64: &value}
+}
+
+// independentPayload rebuilds the payload exactly the way VerifyEntry does but
+// standalone, so the fuzz target can re-verify a `verified` verdict rather than
+// trusting the engine's own word for it. hasPayload is false for the
+// source-account arm, which has no payload of its own.
+func independentPayload(entry xdr.SorobanAuthorizationEntry) (payload [32]byte, hasPayload bool, err error) {
+	if entry.Credentials.Type == xdr.SorobanCredentialsTypeSorobanCredentialsSourceAccount {
+		return [32]byte{}, false, nil
+	}
+	credentials, err := addressCredentials(entry.Credentials)
+	if err != nil {
+		return [32]byte{}, false, err
+	}
+	preimage, err := Preimage(entry, uint32(credentials.SignatureExpirationLedger), network.TestNetworkPassphrase)
+	if err != nil {
+		return [32]byte{}, false, err
+	}
+	payload, err = Payload(preimage)
+	if err != nil {
+		return [32]byte{}, false, err
+	}
+	return payload, true, nil
+}
+
+// FuzzVerifyEntry feeds arbitrary entry bytes through VerifyEntry and checks the
+// guarantees docs/verification-limits.md states, as invariants:
+//
+//   - It never reports verified for a signature crypto/ed25519 rejects. A
+//     verified verdict is independently re-checked here, so a false verified —
+//     the worst output this library can produce — cannot pass unnoticed.
+//   - An invalid verdict corresponds to a readable signature ed25519 rejects,
+//     and a cannot_check verdict on an account node to a signature the account
+//     shape cannot read.
+//   - A node addressed to a C… contract is always cannot_check, whatever its
+//     signature value, and never verified.
+//   - Malformed, truncated and wrong-type signature values produce a verdict
+//     rather than a panic; a panic is a fuzz finding by construction.
+//
+// The golden vectors are the committed seeds (cmd/gencorpus); this target adds
+// corrupted signature shapes on top, which are the inputs a decoder written to
+// assume well-formed signatures would break on.
+func FuzzVerifyEntry(f *testing.F) {
+	// Seed with a realistic signed entry, then the corrupted variants. The
+	// helpers take testing.TB, which *testing.F satisfies; a &testing.T{}
+	// literal would panic on Helper/Fatalf rather than report a bad seed.
+	entry := entryForArm(f, xdr.SorobanCredentialsTypeSorobanCredentialsAddressV2, 42)
+	signer := NewEd25519Signer(testKeypair(f, "soroauth-preimage-signer"))
+	if signed, err := AuthorizeEntry(context.Background(), entry, signer, testValidUntilLedger, network.TestNetworkPassphrase); err == nil {
+		if raw, err := signed.MarshalBinary(); err == nil {
+			f.Add(raw)
+		}
+		for _, corrupt := range corruptSignatureShapes(f, signed) {
+			f.Add(corrupt)
+		}
+	}
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var entry xdr.SorobanAuthorizationEntry
+		if err := entry.UnmarshalBinary(data); err != nil {
+			return
+		}
+
+		report, err := VerifyEntry(entry, network.TestNetworkPassphrase)
+		if err != nil {
+			// An unsupported credentials arm, or a body this engine refuses,
+			// is a clean error and not a report. A refusal is safe.
+			return
+		}
+
+		if entry.Credentials.Type == xdr.SorobanCredentialsTypeSorobanCredentialsSourceAccount {
+			if len(report.Nodes) != 0 {
+				t.Errorf("source-account entry reported %d nodes, want 0", len(report.Nodes))
+			}
+			return
+		}
+
+		nodes, err := credentialNodes(&entry)
+		if err != nil {
+			t.Fatalf("VerifyEntry returned a report but the credential nodes are unreadable: %v", err)
+		}
+		if len(report.Nodes) != len(nodes) {
+			t.Fatalf("VerifyEntry reported %d nodes, credentialNodes found %d", len(report.Nodes), len(nodes))
+		}
+
+		payload, hasPayload, err := independentPayload(entry)
+		if err != nil {
+			t.Fatalf("VerifyEntry returned a report but the payload will not rebuild: %v", err)
+		}
+		if !hasPayload {
+			t.Fatal("a non-source entry produced no payload")
+		}
+
+		for i, verdict := range report.Nodes {
+			signature := *nodes[i].signature
+
+			var address xdr.ScAddress
+			if err := address.UnmarshalBinary(nodes[i].encoded); err != nil {
+				t.Fatalf("node %d address will not decode: %v", i, err)
+			}
+
+			if address.Type != xdr.ScAddressTypeScAddressTypeAccount {
+				if verdict.Verdict != VerdictCannotCheck {
+					t.Errorf("contract node %d reported %q, want %q", i, verdict.Verdict, VerdictCannotCheck)
+				}
+				continue
+			}
+
+			switch verdict.Verdict {
+			case VerdictVerified:
+				publicKey, rawSignature, err := parseAccountSignature(signature)
+				if err != nil {
+					t.Fatalf("node %d reported verified but its shape is unreadable: %v", i, err)
+				}
+				if !ed25519.Verify(ed25519.PublicKey(publicKey), payload[:], rawSignature) {
+					t.Errorf("node %d reported verified but crypto/ed25519 rejects the signature", i)
+				}
+			case VerdictInvalid:
+				publicKey, rawSignature, err := parseAccountSignature(signature)
+				if err != nil {
+					t.Fatalf("node %d reported invalid but its shape is unreadable: %v", i, err)
+				}
+				if ed25519.Verify(ed25519.PublicKey(publicKey), payload[:], rawSignature) {
+					t.Errorf("node %d reported invalid but crypto/ed25519 accepts the signature", i)
+				}
+			case VerdictUnsigned:
+				if isSigned(signature) {
+					t.Errorf("node %d reported unsigned but carries a signature", i)
+				}
+			case VerdictCannotCheck:
+				if _, _, err := parseAccountSignature(signature); err == nil {
+					t.Errorf("node %d reported cannot_check for a readable account signature", i)
+				}
+			default:
+				t.Errorf("node %d reported an unknown verdict %q", i, verdict.Verdict)
+			}
+		}
+	})
+}
+
+// corruptSignatureShapes returns a signed entry re-encoded with a range of
+// malformed, truncated and wrong-type signature values, the inputs
+// docs/verification-limits.md says must produce a verdict and never a panic.
+func corruptSignatureShapes(t testing.TB, signed xdr.SorobanAuthorizationEntry) [][]byte {
+	t.Helper()
+
+	shapes := []xdr.ScVal{
+		{Type: xdr.ScValTypeScvVoid},
+		scVec(),
+		scBytes([]byte("not the account shape")),
+		scI64(7),
+		scVec(scMapVal(), scMapVal()),
+		scVec(scMapVal()),
+		scVec(scSymbol("x")),
+	}
+
+	var out [][]byte
+	for _, shape := range shapes {
+		candidate, err := xdrcopyEntry(t, signed)
+		if err != nil {
+			continue
+		}
+		credentials, err := addressCredentials(candidate.Credentials)
+		if err != nil {
+			continue
+		}
+		credentials.Signature = shape
+		if raw, err := candidate.MarshalBinary(); err == nil {
+			out = append(out, raw)
+		}
+	}
+
+	// A truncated classic-account signature: a 31-byte public key and a
+	// 63-byte signature, which a length-check written with the wrong constant
+	// would accept.
+	publicKey := make([]byte, ed25519.PublicKeySize-1)
+	rawSignature := make([]byte, ed25519.SignatureSize-1)
+	truncated := scVec(accountSignature(publicKey, rawSignature))
+	if candidate, err := xdrcopyEntry(t, signed); err == nil {
+		if credentials, err := addressCredentials(candidate.Credentials); err == nil {
+			credentials.Signature = truncated
+			if raw, err := candidate.MarshalBinary(); err == nil {
+				out = append(out, raw)
+			}
+		}
+	}
+
+	return out
+}
+
+// TestVerificationReportStringGolden verifies the String() output matches the golden format.
+func TestVerificationReportStringGolden(t *testing.T) {
+	tests := []struct {
+		name   string
+		report VerificationReport
+		want   string
+	}{
+		{
+			name: "source account",
+			report: VerificationReport{
+				CredentialType: CredentialTypeSourceAccount,
+				Note:           "source-account credentials carry no signature payload of their own; the transaction envelope's signature covers them, so there is nothing here to verify",
+			},
+			want: "source_account (no payload to verify): source-account credentials carry no signature payload of their own; the transaction envelope's signature covers them, so there is nothing here to verify\n",
+		},
+		{
+			name: "verified address v2",
+			report: VerificationReport{
+				CredentialType:   CredentialTypeAddressV2,
+				AddressBound:     true,
+				Address:          "GC33NWBJFXQSQMD3AMHTFEFT36IH5ZBG24L5RZMQGKO2SPBTVB74VZI5",
+				ValidUntilLedger: 1234567,
+				Nodes: []NodeVerdict{
+					{Address: "GC33NWBJFXQSQMD3AMHTFEFT36IH5ZBG24L5RZMQGKO2SPBTVB74VZI5", Verdict: VerdictVerified},
+				},
+			},
+			want: "VERIFIED: all credential nodes verified [GC33NWBJFXQSQMD3AMHTFEFT36IH5ZBG24L5RZMQGKO2SPBTVB74VZI5] [address_v2]\n  valid until ledger: 1234567\n  address-bound: yes\n\ncredential nodes:\n  GC33NWBJFXQSQMD3AMHTFEFT36IH5ZBG24L5RZMQGKO2SPBTVB74VZI5: verified\n",
+		},
+		{
+			name: "unsigned node",
+			report: VerificationReport{
+				CredentialType: CredentialTypeAddressV2,
+				AddressBound:   true,
+				Address:        "GC33NWBJFXQSQMD3AMHTFEFT36IH5ZBG24L5RZMQGKO2SPBTVB74VZI5",
+				Nodes: []NodeVerdict{
+					{Address: "GC33NWBJFXQSQMD3AMHTFEFT36IH5ZBG24L5RZMQGKO2SPBTVB74VZI5", Verdict: VerdictUnsigned, Reason: "the node carries no signature (Void or an empty vector)"},
+				},
+			},
+			want: "NOT VERIFIED: unsigned node(s) present [GC33NWBJFXQSQMD3AMHTFEFT36IH5ZBG24L5RZMQGKO2SPBTVB74VZI5] [address_v2]\n  address-bound: yes\n\ncredential nodes:\n  GC33NWBJFXQSQMD3AMHTFEFT36IH5ZBG24L5RZMQGKO2SPBTVB74VZI5: unsigned (the node carries no signature (Void or an empty vector))\n",
+		},
+		{
+			name: "cannot check contract node",
+			report: VerificationReport{
+				CredentialType: CredentialTypeAddressV2,
+				AddressBound:   true,
+				Address:        "CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+				Nodes: []NodeVerdict{
+					{Address: "CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX", Verdict: VerdictCannotCheck, Reason: "the node addresses a C… contract; only the contract's __check_auth defines whether its signature is valid, so this cannot be checked offline"},
+				},
+			},
+			want: "NOT VERIFIED: invalid or uncheckable node(s) [CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX] [address_v2]\n  address-bound: yes\n\ncredential nodes:\n  CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX: cannot_check (the node addresses a C… contract; only the contract's __check_auth defines whether its signature is valid, so this cannot be checked offline)\n",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := tt.report.String()
+			if got != tt.want {
+				t.Errorf("String() output mismatch:\n got:\n%s want:\n%s", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestVerificationReportStringDoesNotPanic verifies String() never panics on pathological values.
+func TestVerificationReportStringDoesNotPanic(t *testing.T) {
+	// Many nodes
+	manyNodes := VerificationReport{
+		CredentialType: CredentialTypeAddressWithDelegates,
+		AddressBound:   true,
+		Address:        "GTOP",
+		Nodes:          make([]NodeVerdict, 1000),
+	}
+	for i := range manyNodes.Nodes {
+		manyNodes.Nodes[i] = NodeVerdict{Address: fmt.Sprintf("G%d", i), Verdict: VerdictVerified}
+	}
+	_ = manyNodes.String() // Should not panic
+
+	// Very long reason
+	longReason := VerificationReport{
+		CredentialType: CredentialTypeAddressV2,
+		AddressBound:   true,
+		Address:        "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+		Nodes: []NodeVerdict{
+			{Address: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF", Verdict: VerdictCannotCheck, Reason: strings.Repeat("x", 10000)},
+		},
+	}
+	_ = longReason.String() // Should not panic
+
+	// Empty report
+	empty := VerificationReport{}
+	_ = empty.String() // Should not panic
 }

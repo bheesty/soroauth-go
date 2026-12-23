@@ -9,7 +9,6 @@ import (
 	"crypto/sha256"
 	"encoding/asn1"
 	"encoding/base64"
-	"errors"
 	"math/big"
 	"testing"
 
@@ -17,9 +16,8 @@ import (
 	"github.com/stellar/go-stellar-sdk/xdr"
 )
 
-// testPasskeyKey derives a deterministic P-256 key from a label, the same way
-// the ed25519 test keys are derived. Nothing is funded and nothing holds value;
-// the point is that a failing test reproduces.
+// testPasskeyKey derives a public P-256 test key from a label; see
+// CONTRIBUTING.md#deterministic-test-keys.
 func testPasskeyKey(t *testing.T, label string) *ecdsa.PrivateKey {
 	t.Helper()
 
@@ -168,10 +166,10 @@ func TestPasskeyAssertionSignerBindsTheChallengeToThePayload(t *testing.T) {
 	if err == nil {
 		t.Fatalf("Sign accepted an assertion made for another payload, returning %+v", got)
 	}
-	if !errors.Is(err, ErrSignatureMismatch) {
+	if !sentinelIs(err, ErrSignatureMismatch) {
 		t.Errorf("error %q does not match ErrSignatureMismatch", err)
 	}
-	if !errors.Is(err, ErrWebAuthnChallengeMismatch) {
+	if !sentinelIs(err, ErrWebAuthnChallengeMismatch) {
 		t.Errorf("error %q does not match ErrWebAuthnChallengeMismatch", err)
 	}
 }
@@ -193,7 +191,7 @@ func TestPasskeyAssertionSignerRejectsAForgedSignature(t *testing.T) {
 	if err == nil {
 		t.Fatalf("Sign accepted a forged assertion, returning %+v", got)
 	}
-	if !errors.Is(err, ErrSignatureMismatch) {
+	if !sentinelIs(err, ErrSignatureMismatch) {
 		t.Errorf("error %q does not match ErrSignatureMismatch", err)
 	}
 
@@ -224,7 +222,7 @@ func TestPasskeyAssertionSignerRejectsATamperedAssertionSignature(t *testing.T) 
 	assertion.Signature[len(assertion.Signature)-1] ^= 0xff
 	signer := NewPasskeySignerFromAssertion(wallet, &key.PublicKey, assertion)
 
-	if _, err := signer.Sign(context.Background(), xdr.HashIdPreimage{}, payload); !errors.Is(err, ErrSignatureMismatch) {
+	if _, err := signer.Sign(context.Background(), xdr.HashIdPreimage{}, payload); !sentinelIs(err, ErrSignatureMismatch) {
 		t.Errorf("error %v does not match ErrSignatureMismatch", err)
 	}
 }
@@ -260,7 +258,7 @@ func TestPasskeyAssertionSignerRequiresUserPresenceAndVerification(t *testing.T)
 			wantErr := (tt.flags&flagUserPresent == 0 && containsRequirement(tt.opts, true)) ||
 				(tt.flags&flagUserVerified == 0 && containsRequirement(tt.opts, false))
 			if wantErr {
-				if !errors.Is(err, ErrVerificationFailed) {
+				if !sentinelIs(err, ErrVerificationFailed) {
 					t.Fatalf("error %v does not match ErrVerificationFailed", err)
 				}
 				return
@@ -295,14 +293,14 @@ func TestPasskeyAssertionSignerWithoutCredentials(t *testing.T) {
 
 	t.Run("no assertion", func(t *testing.T) {
 		signer := NewPasskeySignerFromAssertion(wallet, &key.PublicKey, nil)
-		if _, err := signer.Sign(context.Background(), xdr.HashIdPreimage{}, payload); !errors.Is(err, ErrMissingSigner) {
+		if _, err := signer.Sign(context.Background(), xdr.HashIdPreimage{}, payload); !sentinelIs(err, ErrMissingSigner) {
 			t.Errorf("error %v does not match ErrMissingSigner", err)
 		}
 	})
 
 	t.Run("no public key", func(t *testing.T) {
 		signer := NewPasskeySignerFromAssertion(wallet, nil, assertion)
-		if _, err := signer.Sign(context.Background(), xdr.HashIdPreimage{}, payload); !errors.Is(err, ErrMissingSigner) {
+		if _, err := signer.Sign(context.Background(), xdr.HashIdPreimage{}, payload); !sentinelIs(err, ErrMissingSigner) {
 			t.Errorf("error %v does not match ErrMissingSigner", err)
 		}
 	})
@@ -313,7 +311,7 @@ func TestPasskeyAssertionSignerWithoutCredentials(t *testing.T) {
 			t.Fatalf("generating a P-384 key: %v", err)
 		}
 		signer := NewPasskeySignerFromAssertion(wallet, &p384.PublicKey, assertion)
-		if _, err := signer.Sign(context.Background(), xdr.HashIdPreimage{}, payload); !errors.Is(err, ErrVerificationFailed) {
+		if _, err := signer.Sign(context.Background(), xdr.HashIdPreimage{}, payload); !sentinelIs(err, ErrVerificationFailed) {
 			t.Errorf("error %v does not match ErrVerificationFailed", err)
 		}
 	})
@@ -329,7 +327,7 @@ func TestPasskeyAssertionSignerHonoursContextCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	if _, err := signer.Sign(ctx, xdr.HashIdPreimage{}, payload); !errors.Is(err, context.Canceled) {
+	if _, err := signer.Sign(ctx, xdr.HashIdPreimage{}, payload); !sentinelIs(err, context.Canceled) {
 		t.Errorf("error %v does not match context.Canceled", err)
 	}
 }

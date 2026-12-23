@@ -3,7 +3,6 @@ package soroauth
 import (
 	"bytes"
 	"context"
-	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -299,7 +298,7 @@ func TestEnvelopeEntriesRejects(t *testing.T) {
 			if err == nil {
 				t.Fatal("EnvelopeEntries returned no error")
 			}
-			if tt.want != nil && !errors.Is(err, tt.want) {
+			if tt.want != nil && !sentinelIs(err, tt.want) {
 				t.Errorf("got %v, want it to wrap %v", err, tt.want)
 			}
 			if tt.contains != "" && !strings.Contains(err.Error(), tt.contains) {
@@ -485,7 +484,7 @@ func TestAuthorizeEnvelopeRejectsAnUnsignedEntry(t *testing.T) {
 
 	signed, err := AuthorizeEnvelope(context.Background(), envelope,
 		[]Signer{NewEd25519Signer(testKeypair(t, present))}, testValidUntilLedger, network.TestNetworkPassphrase)
-	if !errors.Is(err, ErrMissingSigner) {
+	if !sentinelIs(err, ErrMissingSigner) {
 		t.Fatalf("got %v, want it to wrap %v", err, ErrMissingSigner)
 	}
 	if !strings.Contains(err.Error(), testKeypair(t, absent).Address()) {
@@ -494,16 +493,47 @@ func TestAuthorizeEnvelopeRejectsAnUnsignedEntry(t *testing.T) {
 	if !strings.Contains(err.Error(), "operation 1") {
 		t.Errorf("the error %q does not name the operation the entry is in", err)
 	}
+	if !strings.Contains(err.Error(), "entry 0") {
+		t.Errorf("the error %q does not name the entry index within the operation", err)
+	}
 
 	if !reflect.DeepEqual(signed, xdr.TransactionEnvelope{}) {
 		t.Error("a failed AuthorizeEnvelope returned a partial envelope, want the zero value")
 	}
 }
 
+// TestAuthorizeEnvelopeSourceOnlyRoundTrip verifies that an envelope whose
+// every authorization entry is on the source-account arm passes through
+// unchanged — read-and-write with no address signers is byte-identical.
+func TestAuthorizeEnvelopeSourceOnlyRoundTrip(t *testing.T) {
+	src := entryForArm(t, xdr.SorobanCredentialsTypeSorobanCredentialsSourceAccount, 0)
+
+	envelope := transactionEnvelope(t, invokeOperation(t, src))
+
+	before, err := xdr.MarshalBase64(envelope)
+	if err != nil {
+		t.Fatalf("encoding input: %v", err)
+	}
+
+	signed, err := AuthorizeEnvelope(context.Background(), envelope, nil,
+		testValidUntilLedger, network.TestNetworkPassphrase)
+	if err != nil {
+		t.Fatalf("AuthorizeEnvelope: %v", err)
+	}
+
+	after, err := xdr.MarshalBase64(signed)
+	if err != nil {
+		t.Fatalf("encoding output: %v", err)
+	}
+	if before != after {
+		t.Error("source-account-only envelope was not byte-identical after round trip")
+	}
+}
+
 func TestAuthorizeEnvelopeRejectsAnEnvelopeWithNoInvokeOperation(t *testing.T) {
 	_, err := AuthorizeEnvelope(context.Background(), transactionEnvelope(t, paymentOperation(t)), nil,
 		testValidUntilLedger, network.TestNetworkPassphrase)
-	if !errors.Is(err, ErrNoInvokeOperation) {
+	if !sentinelIs(err, ErrNoInvokeOperation) {
 		t.Fatalf("got %v, want it to wrap %v", err, ErrNoInvokeOperation)
 	}
 }
@@ -517,7 +547,7 @@ func TestAuthorizeEnvelopeHonoursContextCancellation(t *testing.T) {
 	// structural validation and the copy as well as the signing loop.
 	_, err := AuthorizeEnvelope(cancelledContext(t), envelope, []Signer{mustNotSign(t, testKeypair(t, label).Address())},
 		testValidUntilLedger, network.TestNetworkPassphrase)
-	if !errors.Is(err, context.Canceled) {
+	if !sentinelIs(err, context.Canceled) {
 		t.Fatalf("got %v, want it to wrap %v", err, context.Canceled)
 	}
 }
@@ -579,7 +609,7 @@ func TestEnvelopePayloadsMatchTheEntries(t *testing.T) {
 
 func TestEnvelopePayloadsRejectsAnEnvelopeWithNoInvokeOperation(t *testing.T) {
 	_, err := EnvelopePayloads(transactionEnvelope(t, paymentOperation(t)), testValidUntilLedger, network.TestNetworkPassphrase)
-	if !errors.Is(err, ErrNoInvokeOperation) {
+	if !sentinelIs(err, ErrNoInvokeOperation) {
 		t.Fatalf("got %v, want it to wrap %v", err, ErrNoInvokeOperation)
 	}
 }
